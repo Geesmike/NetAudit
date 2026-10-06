@@ -38,7 +38,9 @@ class ScopeError(ValueError):
 
 
 def _is_private(net: ipaddress._BaseNetwork) -> bool:
-    return any(net.subnet_of(p) for p in _PRIVATE_NETS)
+    # subnet_of() raises TypeError across IP versions, so IPv6 input must be
+    # filtered here to surface as a clean ScopeError rather than a 500.
+    return any(net.version == p.version and net.subnet_of(p) for p in _PRIVATE_NETS)
 
 
 def validate_target(target: str) -> str:
@@ -57,7 +59,7 @@ def validate_target(target: str) -> str:
             start_ip = ipaddress.ip_address(base.strip())
         except ValueError as exc:
             raise ScopeError(f"Invalid address: {base!r}") from exc
-        if not _is_private(ipaddress.ip_network(f"{start_ip}/32")):
+        if not _is_private(ipaddress.ip_network(start_ip)):
             raise ScopeError(
                 f"{start_ip} is not a private/local address. "
                 "This tool only scans your own LAN."
@@ -80,6 +82,24 @@ def validate_target(target: str) -> str:
             "192.168/16, 169.254/16, 100.64/10)."
         )
     return str(net) if "/" in target else str(net.network_address)
+
+
+def in_target(target: str, ip: str | None) -> bool:
+    """True if `ip` falls inside a validated target (IP, CIDR, or a.b.c.x-y)."""
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+        if "-" in target and "/" not in target:
+            base, _, end = target.partition("-")
+            start = ipaddress.ip_address(base)
+            if addr.version != 4 or start.version != 4:
+                return False
+            return (addr.packed[:3] == start.packed[:3]
+                    and start.packed[3] <= addr.packed[3] <= int(end))
+        return addr in ipaddress.ip_network(target, strict=False)
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -129,27 +149,43 @@ def discover(target: str) -> list[str]:
     return hosts
 
 
-def _arp_table() -> dict[str, str]:
-    """Read the system neighbor (ARP) table: {ip: mac}. Works without root."""
-    table: dict[str, str] = {}
+def _neigh() -> dict[str, tuple[str, str]]:
+    """Read the kernel neighbor (ARP) table: {ip: (mac, state)}. No root needed."""
+    table: dict[str, tuple[str, str]] = {}
     try:
         out = subprocess.run(["ip", "neigh", "show"],
                              capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return table
-    for line in out.stdout.splitlines():
+    return parse_neigh(out.stdout)
+
+
+def parse_neigh(text: str) -> dict[str, tuple[str, str]]:
+    table: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
         parts = line.split()
         if len(parts) < 2 or parts[0].count(".") != 3 or "lladdr" not in parts:
             continue
-        if parts[-1] == "FAILED":
+        if parts[-1] in ("FAILED", "INCOMPLETE"):
             continue
         try:
             mac = parts[parts.index("lladdr") + 1]
         except (ValueError, IndexError):
             continue
         if mac:
-            table[parts[0]] = mac
+            table[parts[0]] = (mac, parts[-1])
     return table
+
+
+def _arp_table() -> dict[str, str]:
+    """{ip: mac} for every resolved neighbor entry."""
+    return {ip: mac for ip, (mac, _state) in _neigh().items()}
+
+
+# Neighbor states that mean "answered ARP within the last ~30 s". nmap's ping
+# sweep makes the kernel ARP every address, so a device that ignores nmap's
+# TCP probes (sleeping phones, firewalled PCs) still shows up here.
+_FRESH_STATES = {"REACHABLE", "DELAY", "PROBE"}
 
 
 def discover_detailed(target: str) -> list[dict]:
@@ -169,7 +205,8 @@ def discover_detailed(target: str) -> list[dict]:
         root = ET.fromstring(out.stdout)
     except ET.ParseError:
         return hosts
-    arp = _arp_table()
+    neigh = _neigh()
+    arp = {ip: mac for ip, (mac, _st) in neigh.items()}
     for host in root.findall("host"):
         status = host.find("status")
         if status is None or status.get("state") != "up":
@@ -186,6 +223,11 @@ def discover_detailed(target: str) -> list[dict]:
             "vendor": mac_el.get("vendor") if mac_el is not None else None,
             "hostname": hn_el.get("name") if hn_el is not None else None,
         })
+    # Add devices that answered ARP but not nmap's probes.
+    seen = {h["ip"] for h in hosts}
+    for ip, (mac, state) in neigh.items():
+        if ip not in seen and state in _FRESH_STATES and in_target(target, ip):
+            hosts.append({"ip": ip, "mac": mac, "vendor": None, "hostname": None})
     return hosts
 
 

@@ -47,6 +47,25 @@ class TestHeuristics(unittest.TestCase):
         self.assertTrue(any("Weak TLS" in t for t in titles))
         self.assertTrue(any("SMB message signing" in t for t in titles))
 
+    def test_cve_dedup_by_id(self):
+        # Same CVE from vulners (already on the port) and CIRCL -> kept once.
+        p = _port(22, "ssh", cves=[{"id": "CVE-1", "cvss": 7.5, "source": "vulners"}])
+        p["cpe"] = ["cpe:/a:openbsd:openssh:8.0"]
+        orig = analysis.cve_lookup_cpe
+        analysis.cve_lookup_cpe = lambda cpe, **kw: [
+            {"id": "CVE-1", "cvss": 7.8, "summary": "x", "source": "circl"},
+            {"id": "CVE-2", "cvss": 5.0, "summary": "y", "source": "circl"}]
+        try:
+            analysis.analyse({"hosts": [_host([p])]}, enrich_cve=True)
+        finally:
+            analysis.cve_lookup_cpe = orig
+        self.assertEqual([c["id"] for c in p["cves"]], ["CVE-1", "CVE-2"])
+
+    def test_network_adb_flagged(self):
+        res = {"hosts": [_host([_port(5555, "adb")])]}
+        analysis.analyse(res, enrich_cve=False)
+        self.assertEqual(res["hosts"][0]["ports"][0]["severity"], "high")
+
     def test_summary_counts(self):
         res = {"hosts": [_host([_port(23, "telnet"), _port(80, "http")])]}
         analysis.analyse(res, enrich_cve=False)
