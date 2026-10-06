@@ -58,6 +58,9 @@ _SENSITIVE = {
     631:  ("low",     "IPP/CUPS printing", "Printer admin interface. Restrict to localhost if not sharing printers."),
     111:  ("medium",  "rpcbind/portmapper", "Exposes RPC services, useful for recon. Firewall off if not needed."),
     2049: ("high",    "NFS", "Network file shares often world-readable. Restrict exports to specific hosts."),
+    5555: ("high",    "Android Debug Bridge (ADB) over network",
+           "ADB gives full shell access to the device to anyone on your network. "
+           "Turn off 'ADB debugging' / 'Network debugging' in the device's developer options."),
 }
 
 # Database services — should not be reachable from the general LAN.
@@ -124,9 +127,13 @@ def analyse_host(host: dict, enrich_cve: bool = False) -> dict:
 
         # CVE enrichment via CIRCL for detected CPEs
         if enrich_cve:
+            # De-dupe by CVE id: vulners and CIRCL can both report the same
+            # one with different fields, so whole-dict comparison misses it.
+            seen = {c.get("id") for c in port["cves"]}
             for cpe in port.get("cpe", []):
                 for cve in cve_lookup_cpe(cpe):
-                    if cve not in port["cves"]:
+                    if cve.get("id") not in seen:
+                        seen.add(cve.get("id"))
                         port["cves"].append(cve)
 
         # Fold CVE severity into the port severity

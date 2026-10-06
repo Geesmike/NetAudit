@@ -24,6 +24,12 @@ class TestScope(unittest.TestCase):
             with self.assertRaises(scanner.ScopeError):
                 scanner.validate_target(t)
 
+    def test_ipv6_rejected_cleanly(self):
+        # Must be ScopeError (-> 400), not TypeError/ValueError (-> 500).
+        for t in ["::1", "fe80::1/64", "2001:db8::/32", "fe80::1-5"]:
+            with self.assertRaises(scanner.ScopeError):
+                scanner.validate_target(t)
+
 
 class TestBuildCmd(unittest.TestCase):
     def test_core_flags(self):

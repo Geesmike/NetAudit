@@ -25,6 +25,17 @@ class TestGuessType(unittest.TestCase):
         self.assertEqual(identify.guess_type("Amazon Technologies Inc.", None, [8009],
                                              "192.168.4.21", "192.168.4.1"), "tv")
 
+    def test_cast_speaker_not_tv(self):
+        # Cast speakers answer on 8008/8009 too; the vendor makes them speakers.
+        self.assertEqual(identify.guess_type("Sonos, Inc.", None, [8009],
+                                             "192.168.4.22"), "speaker")
+        self.assertEqual(identify.guess_type("Google, Inc.", "Nest-Mini", [8008, 8009],
+                                             "192.168.4.23"), "speaker")
+
+    def test_google_chromecast_is_tv(self):
+        self.assertEqual(identify.guess_type("Google, Inc.", "Chromecast-Ultra", [8009],
+                                             "192.168.4.24"), "tv")
+
     def test_camera(self):
         self.assertEqual(identify.guess_type("Hikvision", None, [554], "192.168.4.7"), "camera")
 

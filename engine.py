@@ -1,0 +1,223 @@
+"""
+NetAudit's always-on live engine.
+
+Runs in the background from app start-up (unless disabled in settings) so the
+dashboard never shows stale data:
+
+  every sweep (default 2 min):
+    1. discovery    nmap ping sweep + fresh ARP entries (scanner.discover_detailed)
+    2. identify     mDNS / UPnP names, models, services (lanid.identify)
+    3. merge        presence store: online/offline with a 2-sweep grace,
+                    sessions, IP/MAC changes, new-device events (monitor.merge_sweep)
+    4. tidy         drop long-gone randomized-MAC ghosts and orphan port records
+    5. ports        refresh ONE device's open ports whose data is oldest /
+                    older than `port_refresh_hours`, raising "new_port" events
+
+"Scan now" kicks the loop to sweep immediately. Every scan path validates
+scope first (scanner.validate_target).
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import devices
+import lanid
+import monitor
+import scanner
+import settings
+
+# Don't retry a device whose background port scan just failed for this long.
+PORT_RETRY_SECS = 3600
+
+
+def ingest(found: list[dict], target: str, *, authoritative: bool,
+           ident: dict | None = None, alerts: bool | None = None) -> list[dict]:
+    """
+    Fold discovered hosts into the presence store, move labels/ports for
+    re-keyed devices, and fire desktop alerts. Used by sweeps and full scans.
+    """
+    with monitor.STORE_LOCK:
+        events, seeded, rekeys = monitor.merge_sweep(
+            found, target, authoritative=authoritative, ident=ident)
+    for old, new in rekeys:
+        devices.rekey(old, new)
+    if alerts is None:
+        alerts = settings.load()["alerts"]
+    if seeded and events and alerts:
+        monitor.notify_events(events)
+    return events
+
+
+class LiveEngine:
+    """Background sweep loop. One instance per app."""
+
+    def __init__(self, target_resolver=None):
+        self._resolve = target_resolver or (lambda: "")
+        self._thread: threading.Thread | None = None
+        # Replaced on every start(), so a loop from a previous start keeps its
+        # own (already set) event and exits instead of being revived.
+        self._stop = threading.Event()
+        self._kick = threading.Event()
+        self._sweep_lock = threading.Lock()
+        self.lock = threading.Lock()
+        self.running = False
+        self.sweeping = False
+        self.phase = "idle"
+        self.target = None
+        self.last_check = None
+        self.last_duration = None
+        self.next_check = None
+        self.last_error = None
+        self.checks = 0
+        self._port_attempts: dict[str, float] = {}
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def apply_settings(self) -> None:
+        """Start, stop or restart to match the saved settings."""
+        s = settings.load()
+        if s["live"]:
+            self.stop()
+            self.start()
+        else:
+            self.stop()
+
+    def start(self) -> dict:
+        with self.lock:
+            if self.running:
+                return {"error": "Live monitoring is already running."}
+            self._stop = threading.Event()
+            self.running = True
+            self.last_error = None
+            self._thread = threading.Thread(target=self._loop, args=(self._stop,),
+                                            daemon=True)
+            self._thread.start()
+        return {"ok": True}
+
+    def stop(self) -> dict:
+        with self.lock:
+            self._stop.set()
+            self._kick.set()      # wake the loop so it notices
+            self.running = False
+            self.next_check = None
+        return {"ok": True}
+
+    def kick(self) -> dict:
+        """Sweep now. Runs a one-off sweep if the loop is stopped."""
+        if self.sweeping:
+            return {"ok": True, "already": True}
+        if self.running:
+            self._kick.set()
+        else:
+            threading.Thread(target=self.sweep_once, daemon=True).start()
+        return {"ok": True}
+
+    # -- the loop ----------------------------------------------------------
+
+    def _loop(self, stop: threading.Event):
+        while not stop.is_set():
+            self.sweep_once()
+            if stop.is_set():
+                break
+            interval = settings.load()["interval"]
+            self.next_check = time.time() + interval
+            self._kick.wait(interval)
+            self._kick.clear()
+
+    def current_target(self) -> str:
+        return settings.load()["target"] or self._resolve()
+
+    def sweep_once(self) -> None:
+        if not self._sweep_lock.acquire(blocking=False):
+            return   # a sweep is already in flight
+        started = time.time()
+        self.sweeping = True
+        self._kick.clear()
+        try:
+            s = settings.load()
+            target = scanner.validate_target(self.current_target())
+            self.target = target
+            self.phase = "discovering devices"
+            found = scanner.discover_detailed(target)
+            self.phase = "identifying devices"
+            ident = lanid.identify([d["ip"] for d in found if d.get("ip")])
+            ingest(found, target, authoritative=True, ident=ident, alerts=s["alerts"])
+            devices.prune_ghosts(s["forget_randomized_days"])
+            devices.prune_orphan_ports()
+            self.last_error = None
+            self.checks += 1
+            self.last_check = time.time()
+            if s["auto_ports"]:
+                self._refresh_ports(s)
+        except scanner.ScopeError as exc:
+            self.last_error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - keep the loop alive
+            self.last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.last_duration = round(time.time() - started, 1)
+            self.phase = "idle"
+            self.sweeping = False
+            self._sweep_lock.release()
+
+    def pick_port_candidate(self, s: dict, now: float | None = None) -> tuple[str, dict] | None:
+        """The online device whose port data is missing or oldest (past the refresh age)."""
+        now = now or time.time()
+        known = monitor.load_known().get("devices", {})
+        store = devices.load_device_ports()
+        cutoff = now - s["port_refresh_hours"] * 3600
+        best = None
+        for k, e in known.items():
+            if not e.get("online", True) or not e.get("ip"):
+                continue
+            if now - self._port_attempts.get(k, 0) < PORT_RETRY_SECS:
+                continue
+            ts = (store.get(k) or {}).get("ts") or 0
+            if ts < cutoff and (best is None or ts < best[0]):
+                best = (ts, k, e)
+        return (best[1], best[2]) if best else None
+
+    def _refresh_ports(self, s: dict) -> None:
+        cand = self.pick_port_candidate(s)
+        if not cand:
+            return
+        key, entry = cand
+        ip = entry["ip"]
+        self._port_attempts[key] = time.time()
+        self.phase = f"checking open ports on {ip}"
+        before = {p["port"] for p in (devices.load_device_ports().get(key) or {}).get("ports", [])}
+        had_record = key in devices.load_device_ports()
+        host, err = devices.scan_device_ports(ip, entry.get("mac"), "standard", use_cve=True)
+        if err or not host:
+            return
+        opened = sorted({p["port"] for p in host.get("ports", [])} - before)
+        if had_record and opened:
+            ev = monitor.make_event("new_port", key, entry,
+                                    "opened " + ", ".join(map(str, opened)))
+            monitor.add_events([ev])
+            if s["alerts"]:
+                monitor.notify_events([ev])
+
+    # -- introspection -----------------------------------------------------
+
+    def status(self) -> dict:
+        known = monitor.load_known()
+        devs = known.get("devices", {}).values()
+        return {
+            "running": self.running,
+            "sweeping": self.sweeping,
+            "phase": self.phase,
+            "target": self.target or self.current_target(),
+            "interval": settings.load()["interval"],
+            "last_check": self.last_check,
+            "last_duration": self.last_duration,
+            "next_check": self.next_check if self.running else None,
+            "last_error": self.last_error,
+            "checks": self.checks,
+            "seeded": known.get("seeded", False),
+            "device_count": len(known.get("devices", {})),
+            "online_count": sum(1 for d in devs if d.get("online", True)),
+            "notify_available": monitor.shutil.which("notify-send") is not None,
+            "rev": monitor.rev(),
+        }

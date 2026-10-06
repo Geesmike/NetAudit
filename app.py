@@ -10,42 +10,47 @@ Run:  python3 app.py   then open http://127.0.0.1:5000
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
+import socket
+import subprocess
 import threading
 import time
 import uuid
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request
 
 import analysis
 import devices as devices_mod
-import monitor as monitor_mod
+import engine
+import monitor
 import oui
 import scanner
+import settings
 import speedtest
 import storage
 
 app = Flask(__name__)
-MONITOR = monitor_mod.Monitor()
 
-# Fetch the IEEE OUI database in the background on first boot (non-blocking).
-threading.Thread(target=oui.ensure_db, daemon=True).start()
+
+_GW_CACHE = {"ts": 0.0, "gw": None}
 
 
 def _gateway() -> str | None:
-    import re
-    import subprocess
+    """Default gateway, cached for 30 s (the dashboard polls every few seconds)."""
+    if time.time() - _GW_CACHE["ts"] < 30:
+        return _GW_CACHE["gw"]
+    gw = None
     try:
         out = subprocess.run(["ip", "route", "show", "default"],
                              capture_output=True, text=True, timeout=5).stdout
         m = re.search(r"default via (\S+)", out)
-        return m.group(1) if m else None
+        gw = m.group(1) if m else None
     except (OSError, subprocess.SubprocessError):
-        return None
-
-# In-memory scan registry. scan_id -> {status, started, finished, result, error, meta}
-_SCANS: dict[str, dict] = {}
-_LOCK = threading.Lock()
+        pass
+    _GW_CACHE.update(ts=time.time(), gw=gw)
+    return gw
 
 
 def _suggest_subnet() -> str:
@@ -54,12 +59,7 @@ def _suggest_subnet() -> str:
     prefix length (e.g. /22) from `ip addr` so the whole network is covered,
     not just a /24 slice. Falls back to a /24 around the primary IP.
     """
-    import ipaddress
-    import socket
-    import subprocess
-
     # Primary outbound IP (no packets sent).
-    ip = None
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("10.255.255.255", 1))
@@ -75,13 +75,44 @@ def _suggest_subnet() -> str:
         for line in out.stdout.splitlines():
             for tok in line.split():
                 if tok.startswith(ip + "/"):
-                    net = ipaddress.ip_interface(tok).network
-                    return str(net)
+                    return str(ipaddress.ip_interface(tok).network)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
     octets = ip.split(".")
     return f"{octets[0]}.{octets[1]}.{octets[2]}.0/24"
+
+
+ENGINE = engine.LiveEngine(target_resolver=_suggest_subnet)
+
+# Fetch the IEEE OUI database in the background on first boot (non-blocking),
+# then start the live engine (sweeps the network every couple of minutes).
+threading.Thread(target=oui.ensure_db, daemon=True).start()
+try:
+    devices_mod.reanalyse_store()
+except Exception:  # noqa: BLE001 - never block start-up on old data
+    pass
+ENGINE.apply_settings()
+
+
+# ---------------------------------------------------------------------------
+# Full security scan (discovery + -sV + CVE, saved to history)
+# ---------------------------------------------------------------------------
+
+# In-memory scan registry. scan_id -> {status, started, finished, result, error, meta}
+# Bounded: finished scans are already persisted by storage, so the oldest
+# finished entries are dropped past MAX_MEM_SCANS.
+_SCANS: dict[str, dict] = {}
+_LOCK = threading.Lock()
+MAX_MEM_SCANS = 20
+
+
+def _prune_scans() -> None:
+    """Drop the oldest finished scans beyond MAX_MEM_SCANS. Caller holds _LOCK."""
+    done = sorted((sid for sid, r in _SCANS.items() if r["finished"]),
+                  key=lambda sid: _SCANS[sid]["started"])
+    for sid in done[:max(0, len(_SCANS) - MAX_MEM_SCANS)]:
+        del _SCANS[sid]
 
 
 def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
@@ -98,6 +129,9 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
             return
         rec["status"] = "analysing"
         analysis.analyse(result, enrich_cve=use_cve)
+        # The scan's discovery pass is a fresh presence sighting too.
+        engine.ingest([{f: h.get(f) for f in ("ip", "mac", "vendor", "hostname")}
+                       for h in result["hosts"]], target, authoritative=False)
         # Fing-style enrichment: vendor (OUI), device type/icon, custom name.
         gw = _gateway()
         labels = devices_mod.load_labels()
@@ -141,7 +175,6 @@ def index():
     return render_template(
         "index.html",
         suggest=_suggest_subnet(),
-        gateway=_suggest_subnet().rsplit(".", 1)[0] + ".1",
         profiles=scanner.PROFILES,
         nmap_ok=scanner.nmap_available(),
         vulners_ok=scanner.vulners_available(),
@@ -168,6 +201,7 @@ def api_scan():
 
     scan_id = uuid.uuid4().hex[:12]
     with _LOCK:
+        _prune_scans()
         _SCANS[scan_id] = {
             "status": "queued",
             "started": time.time(),
@@ -240,7 +274,71 @@ def api_diff_latest():
 
 
 # ---------------------------------------------------------------------------
-# Fing-style device inventory, detail, labels, ping, network info
+# Live dashboard: one cheap poll endpoint + engine controls + settings
+# ---------------------------------------------------------------------------
+
+@app.route("/api/live")
+def api_live():
+    """
+    Engine status every call; devices/overview/events only when the store
+    revision has moved past the client's `rev`, so polling every few seconds
+    stays cheap and the UI is never behind the store.
+    """
+    status = ENGINE.status()
+    try:
+        client_rev = int(request.args.get("rev", "-1"))
+    except ValueError:
+        client_rev = -1
+    out = {"status": status, "rev": status["rev"], "changed": client_rev != status["rev"]}
+    if out["changed"]:
+        devs = devices_mod.inventory(_gateway())
+        out["devices"] = devs
+        out["overview"] = devices_mod.overview(devs)
+        out["events"] = list(reversed(monitor.load_events()[-60:]))
+    return jsonify(out)
+
+
+@app.route("/api/sweep", methods=["POST"])
+def api_sweep():
+    if not scanner.nmap_available():
+        return jsonify({"error": "nmap is not installed."}), 400
+    return jsonify(ENGINE.kick())
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
+def api_settings():
+    if request.method == "GET":
+        return jsonify({"settings": settings.load(), "auto_target": _suggest_subnet()})
+    data = request.get_json(force=True, silent=True) or {}
+    if data.get("target"):
+        try:
+            data["target"] = scanner.validate_target(data["target"])
+        except scanner.ScopeError as exc:
+            return jsonify({"error": str(exc)}), 400
+    new = settings.update(data)
+    ENGINE.apply_settings()
+    return jsonify({"settings": new, "auto_target": _suggest_subnet()})
+
+
+@app.route("/api/baseline/reset", methods=["POST"])
+def api_baseline_reset():
+    res = monitor.reset_baseline()
+    if res.get("ok"):
+        ENGINE.kick()
+    return jsonify(res)
+
+
+@app.route("/api/events")
+def api_events():
+    try:
+        limit = max(1, min(1000, int(request.args.get("limit", "200"))))
+    except ValueError:
+        limit = 200
+    return jsonify({"events": list(reversed(monitor.load_events()[-limit:]))})
+
+
+# ---------------------------------------------------------------------------
+# Fing-style device inventory, detail, labels, ping, wake, network info
 # ---------------------------------------------------------------------------
 
 @app.route("/api/netinfo")
@@ -255,12 +353,26 @@ def api_devices():
     return jsonify({"devices": devices_mod.inventory(_gateway()), "oui": oui_info})
 
 
+@app.route("/api/devices.csv")
+def api_devices_csv():
+    body = devices_mod.devices_csv(devices_mod.inventory(_gateway()))
+    stamp = time.strftime("%Y%m%d-%H%M")
+    return Response(body, mimetype="text/csv", headers={
+        "Content-Disposition": f"attachment; filename=netaudit-devices-{stamp}.csv"})
+
+
 @app.route("/api/device/<key>")
 def api_device(key: str):
     dev = devices_mod.get_device(key, _gateway())
     if not dev:
         return jsonify({"error": "unknown device"}), 404
     return jsonify(dev)
+
+
+@app.route("/api/device/<key>", methods=["DELETE"])
+def api_device_forget(key: str):
+    res = devices_mod.forget(key)
+    return jsonify(res), (404 if res.get("error") else 200)
 
 
 @app.route("/api/device/<key>/label", methods=["POST"])
@@ -271,6 +383,19 @@ def api_device_label(key: str):
         type_override=data.get("type", "")))
 
 
+@app.route("/api/device/<key>/wake", methods=["POST"])
+def api_device_wake(key: str):
+    dev = devices_mod.get_device(key)
+    if not dev:
+        return jsonify({"error": "unknown device"}), 404
+    try:
+        scanner.validate_target(dev["ip"])   # only devices on our private LAN
+    except scanner.ScopeError as exc:
+        return jsonify({"error": str(exc)}), 400
+    res = devices_mod.wake(dev.get("mac"))
+    return jsonify(res), (400 if res.get("error") else 200)
+
+
 # On-demand single-device port scan (background; one at a time).
 _DEVSCAN = {"running": False, "key": None, "phase": None,
             "result": None, "error": None}
@@ -279,31 +404,13 @@ _DEVSCAN = {"running": False, "key": None, "phase": None,
 def _run_devscan(key: str, ip: str, mac: str, profile: str, use_cve: bool,
                  safe_scripts: bool = False):
     try:
-        scanner.validate_target(ip)
         _DEVSCAN["phase"] = "scanning"
-        # -Pn host scan (no discovery pass) so a firewalled host is still scanned.
-        res = scanner.scan_known_hosts([ip], profile=profile, use_cve=use_cve,
-                                       safe_scripts=safe_scripts)
-        if res.get("error"):
-            _DEVSCAN["error"] = res["error"]
-            return
-        analysis.analyse(res, enrich_cve=use_cve)
-        gw = _gateway()
-        labels = devices_mod.load_labels()
-        hosts = res["hosts"]
-        # `--open` drops a host that has zero open ports, so synthesize an empty
-        # entry — a scanned device must be recorded (with a timestamp) even when
-        # nothing is open, or its card would still look "never scanned".
-        if not any(h.get("ip") == ip for h in hosts):
-            hosts.append({"ip": ip, "mac": mac, "hostname": None,
-                          "vendor": None, "ports": []})
-        for h in hosts:
-            if not h.get("mac"):
-                h["mac"] = mac   # keep the same MAC key the card uses
-        hosts = [devices_mod.enrich(h, gw, h, labels) for h in hosts]
-        devices_mod.record_host_ports(hosts)
-        host = next((h for h in hosts if h.get("ip") == ip), None)
-        _DEVSCAN["result"] = host
+        host, err = devices_mod.scan_device_ports(ip, mac, profile, use_cve,
+                                                  safe_scripts, _gateway())
+        if err:
+            _DEVSCAN["error"] = err
+        else:
+            _DEVSCAN["result"] = host
     except scanner.ScopeError as exc:
         _DEVSCAN["error"] = str(exc)
     except Exception as exc:  # noqa: BLE001
@@ -352,47 +459,10 @@ def api_ping():
     return jsonify(devices_mod.ping(ip))
 
 
-# Discovery-only scan: find devices (no port scan). Fast. Feeds the device list.
-_DISCOVER = {"running": False, "phase": None, "count": None, "error": None}
+# ---------------------------------------------------------------------------
+# Internet speed test (background so it never blocks the dashboard polling)
+# ---------------------------------------------------------------------------
 
-
-def _run_discover(target: str):
-    try:
-        _DISCOVER["phase"] = "discovering"
-        devs = scanner.discover_detailed(target)
-        _DISCOVER["count"] = devices_mod.upsert_discovered(devs)
-    except scanner.ScopeError as exc:
-        _DISCOVER["error"] = str(exc)
-    except Exception as exc:  # noqa: BLE001
-        _DISCOVER["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        _DISCOVER["running"] = False
-        _DISCOVER["phase"] = "done"
-
-
-@app.route("/api/discover", methods=["POST"])
-def api_discover():
-    if not scanner.nmap_available():
-        return jsonify({"error": "nmap is not installed."}), 400
-    if _DISCOVER["running"]:
-        return jsonify({"error": "A discovery scan is already running."}), 409
-    data = request.get_json(force=True, silent=True) or {}
-    try:
-        target = scanner.validate_target(data.get("target", ""))
-    except scanner.ScopeError as exc:
-        return jsonify({"error": str(exc)}), 400
-    _DISCOVER.update({"running": True, "phase": "starting",
-                      "count": None, "error": None})
-    threading.Thread(target=_run_discover, args=(target,), daemon=True).start()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/discover/status")
-def api_discover_status():
-    return jsonify(_DISCOVER)
-
-
-# Internet speed test (background so it never blocks the dashboard polling).
 _SPEEDTEST = {"running": False, "phase": None, "result": None}
 
 
@@ -425,44 +495,10 @@ def api_speedtest_status():
         "running": _SPEEDTEST["running"],
         "phase": _SPEEDTEST["phase"],
         "result": _SPEEDTEST["result"] or speedtest.load_last(),
+        "history": speedtest.load_history()[-30:],
     })
-
-
-# ---------------------------------------------------------------------------
-# Device monitor — desktop alerts on network changes
-# ---------------------------------------------------------------------------
-
-@app.route("/api/monitor/start", methods=["POST"])
-def api_monitor_start():
-    if not scanner.nmap_available():
-        return jsonify({"error": "nmap is not installed."}), 400
-    data = request.get_json(force=True, silent=True) or {}
-    target = data.get("target", "")
-    interval = data.get("interval", 300)
-    scan_ports = bool(data.get("scan_ports", False))
-    try:
-        res = MONITOR.start(target, interval, scan_ports=scan_ports)
-    except scanner.ScopeError as exc:
-        return jsonify({"error": str(exc)}), 400
-    code = 400 if res.get("error") else 200
-    return jsonify(res), code
-
-
-@app.route("/api/monitor/stop", methods=["POST"])
-def api_monitor_stop():
-    return jsonify(MONITOR.stop())
-
-
-@app.route("/api/monitor/status")
-def api_monitor_status():
-    return jsonify(MONITOR.status())
-
-
-@app.route("/api/monitor/reset", methods=["POST"])
-def api_monitor_reset():
-    return jsonify(MONITOR.reset_baseline())
 
 
 if __name__ == "__main__":
     # Bind to localhost only — the dashboard is for you, not the network.
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

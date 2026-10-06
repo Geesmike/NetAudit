@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -10,18 +11,26 @@ import oui  # noqa: E402
 import storage  # noqa: E402
 
 
+def isolate(tmp):
+    """Point every data store at a temp dir."""
+    import settings
+    monitor.DATA_DIR = tmp
+    monitor.KNOWN_FILE = os.path.join(tmp, "known.json")
+    monitor.EVENTS_FILE = os.path.join(tmp, "events.json")
+    devices.DATA_DIR = tmp
+    devices.LABELS_FILE = os.path.join(tmp, "labels.json")
+    devices.DEVICE_PORTS_FILE = os.path.join(tmp, "device_ports.json")
+    storage.DATA_DIR = tmp
+    storage.SCANS_DIR = os.path.join(tmp, "scans")
+    settings.DATA_DIR = tmp
+    settings.SETTINGS_FILE = os.path.join(tmp, "settings.json")
+    oui._DB = {}  # built-in vendor fallback only
+
+
 class TestDevices(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        monitor.DATA_DIR = self.tmp
-        monitor.KNOWN_FILE = os.path.join(self.tmp, "known.json")
-        monitor.EVENTS_FILE = os.path.join(self.tmp, "events.json")
-        devices.DATA_DIR = self.tmp
-        devices.LABELS_FILE = os.path.join(self.tmp, "labels.json")
-        devices.DEVICE_PORTS_FILE = os.path.join(self.tmp, "device_ports.json")
-        storage.DATA_DIR = self.tmp
-        storage.SCANS_DIR = os.path.join(self.tmp, "scans")
-        oui._DB = {}  # built-in vendor fallback only
+        isolate(self.tmp)
 
     def test_dev_key(self):
         self.assertEqual(devices.dev_key("AA:BB:CC:DD:EE:FF", "1.2.3.4"), "aa:bb:cc:dd:ee:ff")
@@ -51,7 +60,8 @@ class TestDevices(unittest.TestCase):
                             "hostname": "_gateway", "ports": [{"port": 53}]},
                            gateway="192.168.4.1")
         self.assertEqual(d["type"], "router")
-        self.assertEqual(d["name"], "_gateway")
+        # "_gateway" is nmap's placeholder, not a name: fall back to the vendor.
+        self.assertEqual(d["name"], d["vendor"])
         self.assertEqual(d["open_ports"], [53])
 
     def test_record_and_load_device_ports(self):
@@ -61,16 +71,6 @@ class TestDevices(unittest.TestCase):
         store = devices.load_device_ports()
         self.assertIn("aa:bb:cc:dd:ee:ff", store)
         self.assertEqual(store["aa:bb:cc:dd:ee:ff"]["ports"][0]["port"], 22)
-
-    def test_upsert_discovered(self):
-        n = devices.upsert_discovered([
-            {"ip": "192.168.4.5", "mac": "aa:bb:cc:00:00:01", "vendor": None, "hostname": None},
-            {"ip": "192.168.4.6", "mac": "aa:bb:cc:00:00:02", "vendor": None, "hostname": None},
-        ])
-        self.assertEqual(n, 2)
-        known = monitor.load_known()["devices"]
-        self.assertEqual(len(known), 2)
-        self.assertTrue(all(e["online"] for e in known.values()))
 
     def test_latest_scan_map_ignores_single_ip(self):
         # CIDR scan (older) + single-IP scan (newer). Fallback must use the CIDR one.
@@ -83,6 +83,110 @@ class TestDevices(unittest.TestCase):
         m = devices._latest_scan_map()
         self.assertIn("192.168.4.45", m)       # from the CIDR scan
         self.assertNotIn("192.168.4.1", m)     # single-IP scan skipped
+
+    def test_inventory_ignores_old_scan_hosts(self):
+        # A host only present in an old full scan must not appear as an
+        # "online" device — the presence store is the source of truth.
+        storage.save_scan({"scan_id": "old", "meta": {"target": "192.168.4.0/24"},
+                           "saved_at": 1000, "result": {"hosts": [
+                               {"ip": "192.168.4.99", "ports": []}]}})
+        self.assertEqual(devices.inventory(), [])
+
+    def test_port_freshness_states(self):
+        now = time.time()
+        monitor.save_known({"seeded": True, "devices": {
+            "aa:00:00:00:00:01": {"ip": "192.168.4.5", "mac": "aa:00:00:00:00:01"},
+            "aa:00:00:00:00:02": {"ip": "192.168.4.6", "mac": "aa:00:00:00:00:02"},
+            "aa:00:00:00:00:03": {"ip": "192.168.4.7", "mac": "aa:00:00:00:00:03"}}})
+        devices.save_device_ports({
+            "aa:00:00:00:00:01": {"ports": [], "ts": now - 60},
+            "aa:00:00:00:00:02": {"ports": [], "ts": now - 3 * 86400}})
+        state = {d["key"]: d["ports_state"] for d in devices.inventory()}
+        self.assertEqual(state, {"aa:00:00:00:00:01": "fresh",
+                                 "aa:00:00:00:00:02": "stale",
+                                 "aa:00:00:00:00:03": "never"})
+
+    def test_forget_removes_everywhere(self):
+        k = "aa:00:00:00:00:01"
+        monitor.save_known({"seeded": True, "devices": {k: {"ip": "192.168.4.5", "mac": k}}})
+        devices.save_device_ports({k: {"ports": [], "ts": 1}})
+        devices.set_label(k, name="x")
+        self.assertTrue(devices.forget(k)["ok"])
+        self.assertNotIn(k, monitor.load_known()["devices"])
+        self.assertNotIn(k, devices.load_device_ports())
+        self.assertNotIn(k, devices.load_labels())
+
+    def test_prune_ghosts_keeps_labelled(self):
+        now = time.time()
+        old = now - 10 * 86400
+        ghost, named, real = "f2:00:00:00:00:01", "f2:00:00:00:00:02", "a4:02:b7:00:00:03"
+        monitor.save_known({"seeded": True, "devices": {
+            ghost: {"ip": "192.168.4.5", "mac": ghost, "online": False, "last_seen": old},
+            named: {"ip": "192.168.4.6", "mac": named, "online": False, "last_seen": old},
+            real: {"ip": "192.168.4.7", "mac": real, "online": False, "last_seen": old}}})
+        devices.set_label(named, name="Kid's phone")
+        self.assertEqual(devices.prune_ghosts(3, now), [ghost])
+        self.assertEqual(set(monitor.load_known()["devices"]), {named, real})
+
+    def test_overview_scores_findings(self):
+        k = "aa:00:00:00:00:01"
+        monitor.save_known({"seeded": True, "devices": {k: {"ip": "192.168.4.5", "mac": k}}})
+        devices.save_device_ports({k: {"ts": time.time(), "severity": "critical", "ports": [
+            {"port": 23, "service": "telnet",
+             "findings": [{"severity": "critical", "title": "Telnet"}]}]}})
+        ov = devices.overview(devices.inventory())
+        self.assertEqual(ov["by_severity"]["critical"], 1)
+        self.assertEqual(ov["score"], 75)
+        self.assertEqual(ov["grade"], "D")     # any critical caps the grade
+        self.assertEqual(ov["findings"][0]["port"], 23)
+
+    def test_overview_counts_cve_driven_severity(self):
+        k = "aa:00:00:00:00:01"
+        monitor.save_known({"seeded": True, "devices": {k: {"ip": "192.168.4.5", "mac": k}}})
+        devices.save_device_ports({k: {"ts": time.time(), "severity": "high", "ports": [
+            {"port": 443, "service": "https", "severity": "high", "product": "nginx",
+             "version": "1.2", "findings": [], "cves": [{"id": "CVE-1", "cvss": 7.5}]}]}})
+        ov = devices.overview(devices.inventory())
+        self.assertEqual(ov["by_severity"]["high"], 1)
+        self.assertIn("nginx 1.2", ov["findings"][0]["title"])
+
+    def test_randomized_mac_gets_readable_name(self):
+        d = devices.enrich({"ip": "192.168.4.58", "mac": "f2:5d:e7:87:ad:33"})
+        self.assertEqual(d["name"], "Private device (.58)")
+        self.assertTrue(d["randomized"])
+
+    def test_reanalyse_applies_current_rules(self):
+        k = "aa:00:00:00:00:01"
+        devices.save_device_ports({k: {"ts": 1, "severity": "info", "ports": [
+            {"port": 23, "service": "telnet", "severity": "info", "findings": [],
+             "cves": [{"id": "CVE-1", "cvss": 5.0}]}]}})
+        devices.reanalyse_store()
+        rec = devices.load_device_ports()[k]
+        self.assertEqual(rec["severity"], "critical")
+        self.assertEqual(rec["ports"][0]["cves"][0]["id"], "CVE-1")   # kept
+
+    def test_uptime(self):
+        now = 100_000.0
+        self.assertEqual(devices.uptime([[now - 86400, None]], now=now), 1.0)
+        self.assertEqual(devices.uptime([[now - 86400, now - 43200]], now=now), 0.5)
+        self.assertIsNone(devices.uptime([], now=now))
+
+    def test_csv_export(self):
+        k = "aa:00:00:00:00:01"
+        monitor.save_known({"seeded": True, "devices": {k: {"ip": "192.168.4.5", "mac": k}}})
+        out = devices.devices_csv(devices.inventory())
+        self.assertIn("192.168.4.5", out)
+        self.assertTrue(out.startswith("name,ip,mac"))
+
+    def test_get_device_falls_back_to_monitor_ports(self):
+        # Device known only from a deep monitor sweep (int ports, no scans):
+        # the detail view must list the same ports the grid counts.
+        monitor.save_known({"seeded": True, "devices": {"aa:bb:cc:00:00:09": {
+            "ip": "192.168.4.9", "mac": "aa:bb:cc:00:00:09", "online": True,
+            "ports": [80, 443]}}})
+        d = devices.get_device("aa:bb:cc:00:00:09")
+        self.assertEqual(d["open_ports"], [80, 443])
+        self.assertEqual([p["port"] for p in d["ports_detail"]], [80, 443])
 
 
 if __name__ == "__main__":

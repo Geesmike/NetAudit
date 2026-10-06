@@ -31,6 +31,8 @@ _UA = {"User-Agent": "NetAudit/1.0"}
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 LAST_FILE = os.path.join(DATA_DIR, "speedtest_last.json")
+HISTORY_FILE = os.path.join(DATA_DIR, "speedtest_history.json")
+MAX_HISTORY = 100
 
 
 def _connect(timeout: int = 20) -> http.client.HTTPSConnection:
@@ -171,15 +173,33 @@ def run(progress=None) -> dict:
     return res
 
 
+def _write(path: str, data) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+
 def _save_last(res: dict) -> None:
     try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = LAST_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(res, fh)
-        os.replace(tmp, LAST_FILE)
+        _write(LAST_FILE, res)
+        _write(HISTORY_FILE, (load_history() + [res])[-MAX_HISTORY:])
     except OSError:
         pass
+
+
+def load_history() -> list[dict]:
+    """Past results, oldest first. Seeds from the last result if no history yet."""
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as fh:
+            hist = json.load(fh)
+            if isinstance(hist, list):
+                return hist
+    except (OSError, ValueError):
+        pass
+    last = load_last()
+    return [last] if last else []
 
 
 def load_last() -> dict | None:

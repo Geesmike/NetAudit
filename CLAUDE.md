@@ -1,7 +1,8 @@
 # NetAudit — project context for Claude
 
 Local-network scanner + security auditor with a Flask web dashboard (a
-Fing-style device view). Defensive only: discovery, service/version detection,
+Fing-style device view) backed by an always-on live engine, so the UI never
+shows stale data. Defensive only: discovery, service/version detection,
 risk heuristics, CVE reporting. **Never add exploitation, brute-forcing, or
 payload delivery.**
 
@@ -18,14 +19,16 @@ python3 -m py_compile *.py  # syntax check
 ```
 
 Tests live in `tests/` (pure-logic, no network/nmap; nmap is stubbed via
-monkeypatched `subprocess.run`). Run them after changing
-`scanner`/`analysis`/`storage`/`devices`/`identify`/`oui`/`speedtest`. They
-cover the bugs this project has hit: scope lock, the `--open` host-drop (via
-`scan()`'s discovery+merge), the single-IP ports wipe (`_latest_scan_map`),
-MAC-key agreement between `monitor._key` and `devices.dev_key`, and CVE-cache
-offline fallback. NOT unit-tested: `app.py` endpoints and `_run_devscan`'s
-empty-host synthesis (importing `app` starts the `oui.ensure_db` thread) — and
-the whole UI (no JS engine here). Verify those in a browser / over HTTP.
+monkeypatched `subprocess.run`). Run them after changing any backend module.
+They cover the bugs this project has hit: scope lock (incl. IPv6 → clean
+`ScopeError`), the `--open` host-drop (via `scan()`'s discovery+merge), the
+single-IP ports wipe (`_latest_scan_map`), MAC-key agreement between
+`monitor._key` and `devices.dev_key`, CVE-cache offline fallback, and (in
+`test_live.py`) presence merging: offline grace, IP-keyed twins, re-keying,
+"new" semantics, engine restart, mDNS packet parsing. NOT unit-tested:
+`app.py` endpoints (importing `app` starts the OUI thread AND the live
+engine), `lanid`'s real network I/O, and the whole UI (no JS engine here).
+Verify those in the browser pane / over HTTP.
 
 Dashboard: http://127.0.0.1:5000 (localhost-only). App-menu launchers in
 `~/.local/share/applications/netaudit*.desktop` both call `netaudit-ctl.sh`,
@@ -47,14 +50,21 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 
 | Module | Responsibility |
 |--------|----------------|
-| `scanner.py` | nmap orchestration, XML parse, **scope validation** |
+| `engine.py` | **always-on sweep loop** (`LiveEngine`) + `ingest()`; started at app import |
+| `monitor.py` | presence store + `merge_sweep` (events, sessions, offline grace), alerts |
+| `lanid.py` | mDNS / UPnP names, models, services (LAN-only, stdlib) |
+| `scanner.py` | nmap orchestration, XML parse, ARP table, **scope validation** |
 | `analysis.py` | risk heuristics + CVE enrichment (CIRCL) + disk cache |
-| `monitor.py` | presence monitor, change events, desktop alerts |
-| `storage.py` | scan persistence + diffing |
+| `devices.py` | inventory/enrich, labels, ports store, forget/prune, overview, WoL, CSV |
+| `identify.py` | device-type/icon guessing (services → hostname → vendor → ports) |
+| `settings.py` | persisted engine settings (`data/settings.json`), clamped |
+| `storage.py` | full-scan persistence + diffing |
 | `oui.py` | IEEE OUI MAC→vendor DB (downloaded once) |
-| `identify.py` | device-type/icon guessing |
-| `devices.py` | device inventory, labels, detail, ping, netinfo |
-| `speedtest.py` | internet speed test (Cloudflare, stdlib urllib) |
+| `speedtest.py` | internet speed test (Cloudflare, stdlib http.client) + history |
+
+The UI polls `/api/live?rev=N` every 3 s: engine status always, devices /
+overview / events only when `monitor.rev()` moved (every store write calls
+`monitor.bump()`). A 1 s ticker re-renders every `.ago` relative time.
 
 ## Gotchas (non-obvious, learned the hard way)
 
@@ -67,14 +77,33 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
   like phones vanish. Always discover first, then merge ports onto the full
   live-host list. Don't "simplify" this back into one nmap call.
 - **Three distinct scan flavors — keep them separate:**
-  (a) **Discovery-only** (`/api/discover` → `scanner.discover_detailed`, the
-  "Scan network" button): finds devices fast, NO port scan, upserts into the
-  known-devices store, never saved to history.
+  (a) **Live sweep** (`engine.LiveEngine.sweep_once`, every `interval` s and
+  on `/api/sweep` = "Scan now"): discovery + `lanid.identify` +
+  `engine.ingest(authoritative=True)`, then ONE background port refresh of
+  the device with the oldest port data. Never saved to history.
   (b) **Full audit** (`/api/scan` → `scanner.scan`, the "Start scan" form):
-  discovery + `-sV` + CVE, saved to history for diffing.
-  (c) **Per-device** (`/api/device/<key>/scan` → `scanner.scan_known_hosts`,
-  the modal's "Scan ports"): `-Pn` host scan of one IP (finds ports even on
-  ping-dropping hosts), writes only `device_ports.json`, NOT history.
+  discovery + `-sV` + CVE, saved to history for diffing; its hosts are also
+  ingested (`authoritative=False` → only misses devices inside its target).
+  (c) **Per-device** (`devices.scan_device_ports`: the modal's "Scan ports"
+  and the engine's background refresh): `-Pn` scan of one IP, writes only
+  `device_ports.json`, NOT history.
+- **The presence store is the device list.** `inventory()` never adds hosts
+  from old saved scans (that resurrected long-gone devices as "online");
+  saved scans are only a ports fallback.
+- **Offline needs `MISS_LIMIT` (2) consecutive missed sweeps**, and
+  discovery also counts fresh ARP entries (`REACHABLE/DELAY/PROBE`) because
+  nmap's unprivileged ping misses sleeping phones. Both stop online/offline
+  flapping.
+- **A MAC-less sighting matches the MAC-keyed entry at that IP**; an
+  IP-keyed entry that reveals its MAC is re-keyed and `devices.rekey` moves its
+  labels/ports. Old IP-keyed twins are merged away on the next sweep.
+- **"New" = first seen after `known["seeded_at"]`** (the baseline), not
+  "first seen today".
+- **ufw drops unicast replies to multicast queries** (conntrack can't match
+  them), so `lanid` sends mDNS/SSDP queries *directly to each device* as well
+  as to the multicast group. Don't "simplify" this to multicast only.
+- **Stored port results are re-analysed at start-up** (`reanalyse_store`),
+  so new rules in `analysis.py` apply to existing data immediately.
 - **`_latest_scan_map()` must ignore single-address scans** (target without
   `/` or `-`). A single-IP scan becoming the ports fallback wipes every other
   device's ports. Per-device results live in `device_ports.json`, keyed by the
@@ -97,7 +126,7 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 - **A stale server on :5000 keeps serving OLD code** while a fresh `start`
   fails with exit 1 — this produced a misleading "only 5 hosts, no MACs"
   result once. After editing code: stop old server → confirm port free → then
-  test over HTTP.
+  test over HTTP. The engine sweeps on boot, so a restart also triggers nmap.
 - **No passwordless sudo here.** Hand sudo steps to the user as `!`-prefixed
   commands rather than running them.
 - **No JS engine (node) installed.** `app.js` can only be bracket/sanity
@@ -105,9 +134,11 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 
 ## Persistence (`data/`)
 
-`scans/<id>.json` (newest 100) · `known_devices.json` · `monitor_events.json`
-(newest 200) · `cve_cache.json` (7-day TTL) · `oui.json` (~1.4 MB, ~40k vendors)
-· `device_labels.json` · `device_ports.json` · `speedtest_last.json`
+`scans/<id>.json` (newest 100) · `known_devices.json` (incl. per-device
+`sessions` for 7 days, `ident`, `missed`; `seeded_at`) · `monitor_events.json`
+(newest 1000) · `cve_cache.json` (7-day TTL) · `oui.json` (~1.4 MB, ~40k
+vendors) · `device_labels.json` · `device_ports.json` · `settings.json`
+· `speedtest_last.json` + `speedtest_history.json` (newest 100)
 · `netaudit.pid` + `netaudit.log`.
 
 `device_ports.json` is the per-device port store (`{key: {ports, severity, ts}}`),
@@ -126,6 +157,11 @@ to the latest full scan), so scanning one device never wipes the others' ports.
 5. `speed.cloudflare.com` — download/upload/latency for the speed test (on
    demand; Cloudflare caps a single `__down` request so it loops ~25 MB
    chunks within an ~8 s time box).
+
+LAN-only (never leaves the local segment): mDNS (5353) and SSDP (1900)
+queries plus UPnP description fetches from `lanid.py`, each sweep — the
+description is only fetched from the responding device's own private IP.
+Wake-on-LAN sends a UDP broadcast on demand.
 
 Don't add external calls without flagging it — users expect this to stay local.
 

@@ -8,18 +8,31 @@ any device for its open ports, services, CVEs, history and a ping test. On
 the security side it flags insecure configurations and cross-references
 detected software against known CVEs.
 
-**Fing-style features**
-- **Device list** with icons by type (router, phone, TV, printer, NAS,
-  camera, IoT, computer…), manufacturer, IP, MAC, and a live online dot.
-- **Network panel**: WiFi SSID, your local + public IP, ISP, gateway, DNS.
-- **Internet speed test**: download, upload, latency and jitter (via
-  Cloudflare); the last result is remembered.
-- **Rename & annotate** any device; names/notes/type persist.
-- **Device detail**: ports + services + CVEs, first/last seen, recent
-  activity, a **Ping** button, and a **Scan ports** button to port-scan that
-  one device on demand (each device keeps its own latest port results).
-- **Presence monitoring** with desktop alerts on new devices, devices going
-  offline/online, MAC changes, and newly-opened ports.
+**Live, Fing-style features**
+- **Always-on live view**: a background engine sweeps your network every
+  couple of minutes (configurable), so online/offline status, "seen 2 min
+  ago" ages and the activity feed are never stale. **Scan now** forces a
+  sweep. A device only goes offline after two missed sweeps, so sleeping
+  phones don't flap.
+- **Real device names**: mDNS and UPnP (LAN-only) supply names, models and
+  advertised services (e.g. *eero Pro 6E*, *firestick*, *AirPlay*,
+  *Google Cast*), plus the manufacturer from the IEEE OUI database.
+- **Device list** with icons by type, search, filters (online / offline /
+  new / issues), sorting, a NEW badge for devices that joined after your
+  baseline, and CSV export.
+- **Ports kept fresh automatically**: one device per sweep gets a background
+  port/service scan, and every card shows how old its port data is.
+- **Security overview**: a network grade and score, plus every risky service
+  or vulnerable version across your devices, with advice.
+- **Device detail**: model, hostname, services, a 24 h presence timeline and
+  uptime, ports + CVEs, recent activity, **Ping**, **Scan ports**,
+  **Wake-on-LAN**, **Forget**, and a rename / notes / type override.
+- **Activity feed + desktop alerts**: new devices, devices going offline or
+  coming back, IP/MAC changes, newly opened ports.
+- **Network panel**: WiFi SSID, local + public IP, ISP, gateway, DNS.
+- **Internet speed test** (Cloudflare) with a history chart.
+- **Settings**: live monitoring on/off, network, sweep interval, port refresh
+  age, alerts, and auto-forgetting old randomized-MAC "ghost" devices.
 
 **This is a defensive assessment tool.** It performs discovery, service/
 version detection, safe nmap scripts, and CVE reporting. It does **not**

@@ -1,21 +1,22 @@
 """
-Device monitor for NetAudit.
+Device presence store for NetAudit.
 
-Periodically sweeps the local network and raises desktop notifications (via
-notify-send) on meaningful changes:
+Holds the known-device baseline (data/known_devices.json) and the change-event
+log (data/monitor_events.json), and folds each network sweep into them:
 
-  * new device appears on the network
-  * a known device goes offline / comes back online
-  * a known IP's MAC address changes (possible spoofing / new device on IP)
-  * (optional) a known device opens a new port
+  * new device appears                       -> "new_device"
+  * a device stops answering                 -> "device_offline"  (after MISS_LIMIT sweeps)
+  * it comes back                            -> "device_online"
+  * a known device moves to a new IP         -> "ip_change"
+  * an IP-keyed device's MAC changes         -> "mac_change"
+  * a background port scan finds new ports   -> "new_port"   (see engine.py)
 
-The baseline persists to data/known_devices.json and an event log to
-data/monitor_events.json, so both survive restarts. Identity is keyed by MAC
-when available (stable across DHCP), else by IP.
+Identity is keyed by MAC when available (stable across DHCP), else by IP.
+Each device also keeps presence sessions ([start, end] pairs, last 7 days) so
+the UI can draw an uptime timeline.
 
-Enable per-device port tracking by starting the monitor with scan_ports=True;
-each sweep then runs a quick port scan of live hosts (heavier, but catches a
-host suddenly exposing RDP/SMB/etc.).
+The sweep loop itself lives in engine.py; this module is the store + merge
+logic so it stays easy to test.
 """
 
 from __future__ import annotations
@@ -32,7 +33,29 @@ import scanner
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 KNOWN_FILE = os.path.join(DATA_DIR, "known_devices.json")
 EVENTS_FILE = os.path.join(DATA_DIR, "monitor_events.json")
-MAX_EVENTS = 200
+MAX_EVENTS = 1000
+MISS_LIMIT = 2                  # consecutive missed sweeps before "offline"
+SESSION_KEEP = 7 * 86400        # presence history retained per device
+
+# Guards read-modify-write of KNOWN_FILE / EVENTS_FILE. The sweep loop, full
+# scans, forget/reset and per-device scans all touch these files from
+# different threads; hold this across load -> save.
+STORE_LOCK = threading.RLock()
+
+# Bumped on every store write so the dashboard can poll cheaply ("has
+# anything changed since revision N?").
+_REV = [0]
+_REV_LOCK = threading.Lock()
+
+
+def bump() -> int:
+    with _REV_LOCK:
+        _REV[0] += 1
+        return _REV[0]
+
+
+def rev() -> int:
+    return _REV[0]
 
 
 def _key(dev: dict) -> str:
@@ -53,6 +76,7 @@ def save_known(data: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
     os.replace(tmp, KNOWN_FILE)
+    bump()
 
 
 def load_events() -> list[dict]:
@@ -69,6 +93,14 @@ def save_events(events: list[dict]) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(events[-MAX_EVENTS:], fh, indent=2)
     os.replace(tmp, EVENTS_FILE)
+    bump()
+
+
+def add_events(new_events: list[dict]) -> None:
+    if not new_events:
+        return
+    with STORE_LOCK:
+        save_events(load_events() + new_events)
 
 
 def notify(title: str, body: str, urgency: str = "normal") -> bool:
@@ -86,225 +118,201 @@ def notify(title: str, body: str, urgency: str = "normal") -> bool:
         return False
 
 
-def _dev_label(entry: dict) -> str:
-    bits = [entry.get("ip")]
-    if entry.get("hostname"):
-        bits.append(entry["hostname"])
-    if entry.get("vendor"):
-        bits.append(entry["vendor"])
+def dev_label(entry: dict) -> str:
+    ident = entry.get("ident") or {}
+    bits = [entry.get("ip"), ident.get("name") or ident.get("hostname")
+            or entry.get("hostname"), entry.get("vendor")]
     return " · ".join(b for b in bits if b)
 
 
-class Monitor:
-    """Background polling monitor. One instance per app."""
+def make_event(etype: str, key: str, entry: dict, detail: str = "",
+               now: float | None = None) -> dict:
+    return {"ts": now or time.time(), "type": etype, "key": key,
+            "ip": entry.get("ip"), "label": dev_label(entry), "detail": detail}
 
-    def __init__(self):
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-        self.lock = threading.Lock()
-        self.target = None
-        self.interval = 300          # seconds
-        self.scan_ports = False
-        self.running = False
-        self.last_check = None       # epoch
-        self.last_error = None
-        self.checks = 0
 
-    # -- lifecycle ---------------------------------------------------------
+def _open_session(entry: dict, now: float) -> None:
+    sessions = entry.setdefault("sessions", [])
+    if not sessions or sessions[-1][1] is not None:
+        sessions.append([now, None])
 
-    def start(self, target: str, interval: int, scan_ports: bool = False) -> dict:
-        target = scanner.validate_target(target)   # may raise ScopeError
-        with self.lock:
-            if self.running:
-                return {"error": "Monitor already running. Stop it first."}
-            self.target = target
-            self.interval = max(30, int(interval))
-            self.scan_ports = bool(scan_ports)
-            self._stop.clear()
-            self.running = True
-            self.last_error = None
-            self._thread = threading.Thread(target=self._loop, daemon=True)
-            self._thread.start()
-        return {"ok": True, "target": self.target, "interval": self.interval,
-                "scan_ports": self.scan_ports}
 
-    def stop(self) -> dict:
-        self._stop.set()
-        with self.lock:
-            self.running = False
-        return {"ok": True}
+def _close_session(entry: dict, at: float) -> None:
+    sessions = entry.get("sessions") or []
+    if sessions and sessions[-1][1] is None:
+        sessions[-1][1] = max(at, sessions[-1][0])
 
-    # -- the loop ----------------------------------------------------------
 
-    def _loop(self):
-        while not self._stop.is_set():
-            try:
-                self._check_once()
-            except scanner.ScopeError as exc:
-                self.last_error = str(exc)
-                with self.lock:
-                    self.running = False
-                return
-            except Exception as exc:  # noqa: BLE001
-                self.last_error = f"{type(exc).__name__}: {exc}"
-            self._stop.wait(self.interval)
+def _trim_sessions(entry: dict, now: float) -> None:
+    keep = [s for s in entry.get("sessions") or []
+            if s[1] is None or s[1] >= now - SESSION_KEEP]
+    entry["sessions"] = keep
 
-    def _scan_ports_for(self, ip: str) -> list[int] | None:
-        """Quick port scan of one host. None on failure (treat as unknown)."""
-        try:
-            res = scanner.scan(ip, profile="quick", use_cve=False, timeout=180)
-            hosts = res.get("hosts") or []
-            if not hosts:
-                return []
-            return sorted(p["port"] for p in hosts[0].get("ports", []))
-        except Exception:  # noqa: BLE001
-            return None
 
-    def _check_once(self):
-        devices = scanner.discover_detailed(self.target)
-        now = time.time()
-        known = load_known()
-        kmap = known.get("devices", {})
-        seeded = known.get("seeded", False)
-        events = load_events()
+def merge_sweep(devices: list[dict], target: str, *, authoritative: bool,
+                ident: dict | None = None, now: float | None = None
+                ) -> tuple[list[dict], bool, list[tuple[str, str]]]:
+    """
+    Fold one sweep into the known-device store. Caller holds STORE_LOCK.
 
-        seen_keys = set()
-        new_events: list[dict] = []
+    `authoritative` sweeps cover the whole network, so every known device not
+    seen counts as a miss. Ad-hoc scans of a narrower target only count misses
+    for devices inside that target.
 
-        def record(etype, entry, detail=""):
-            ev = {"ts": now, "type": etype, "ip": entry.get("ip"),
-                  "label": _dev_label(entry), "detail": detail}
-            new_events.append(ev)
+    Returns (new events, was the baseline already seeded, [(old_key, new_key)]
+    re-keys so callers can move labels/ports along).
+    """
+    now = now or time.time()
+    ident = ident or {}
+    known = load_known()
+    kmap: dict[str, dict] = known.get("devices", {})
+    seeded = known.get("seeded", False)
+    events: list[dict] = []
+    rekeys: list[tuple[str, str]] = []
 
-        for dev in devices:
-            k = _key(dev)
-            if not k:
-                continue
-            seen_keys.add(k)
-            ports = self._scan_ports_for(dev["ip"]) if self.scan_ports else None
+    def record(etype, key, entry, detail=""):
+        if seeded:
+            events.append(make_event(etype, key, entry, detail, now))
 
-            if k in kmap:
-                entry = kmap[k]
-                was_online = entry.get("online", True)
-                # MAC change on a known IP-keyed device
-                old_mac = entry.get("mac")
-                if dev.get("mac") and old_mac and dev["mac"] != old_mac:
-                    if seeded:
-                        record("mac_change", entry,
-                                f"MAC {old_mac} → {dev['mac']}")
-                # New ports
-                if ports is not None:
-                    old_ports = entry.get("ports")
-                    if old_ports is not None:
-                        opened = sorted(set(ports) - set(old_ports))
-                        if opened and seeded:
-                            record("new_port", entry,
-                                    "opened " + ", ".join(str(p) for p in opened))
-                    entry["ports"] = ports
-                # Back online
-                if not was_online and seeded:
-                    record("device_online", entry, "back online")
-                entry["online"] = True
-                entry["last_seen"] = now
-                for f in ("hostname", "vendor", "mac"):
-                    if dev.get(f) and not entry.get(f):
-                        entry[f] = dev[f]
-            else:
-                entry = {
-                    "ip": dev.get("ip"), "mac": dev.get("mac"),
-                    "vendor": dev.get("vendor"), "hostname": dev.get("hostname"),
-                    "first_seen": now, "last_seen": now, "online": True,
-                    "ports": ports,
-                }
-                kmap[k] = entry
-                if seeded:
-                    record("new_device", entry, "new device")
+    # ip -> key of the most recently seen device at that IP.
+    by_ip: dict[str, str] = {}
+    for k, e in sorted(kmap.items(), key=lambda kv: kv[1].get("last_seen") or 0):
+        if e.get("ip"):
+            by_ip[e["ip"]] = k
 
-        # Offline detection: known & previously-online devices not seen now.
-        for k, entry in kmap.items():
-            if k not in seen_keys and entry.get("online", True):
-                entry["online"] = False
-                if seeded:
-                    record("device_offline", entry, "went offline")
+    seen: set[str] = set()
+    for dev in devices:
+        ip, mac = dev.get("ip"), (dev.get("mac") or "").lower() or None
+        k = _key(dev)
+        if not k:
+            continue
+        if not mac and by_ip.get(ip) and kmap[by_ip[ip]].get("mac"):
+            # MAC unknown this time (ARP entry not populated yet): same device
+            # as the MAC-keyed entry at this IP, not a new IP-keyed twin.
+            k = by_ip[ip]
+        elif mac and k not in kmap and ip in kmap and not kmap[ip].get("mac"):
+            # An IP-keyed device just revealed its MAC: re-key it.
+            kmap[k] = kmap.pop(ip)
+            rekeys.append((ip, k))
+        if k in seen:
+            continue
+        seen.add(k)
 
-        known["devices"] = kmap
-        known["updated"] = now
-        self.checks += 1
-        self.last_check = now
+        if k in kmap:
+            entry = kmap[k]
+            old_mac = entry.get("mac")
+            if mac and old_mac and mac != old_mac.lower():
+                record("mac_change", k, entry, f"MAC {old_mac} → {mac}")
+                entry["mac"] = mac
+            if ip and entry.get("ip") and ip != entry["ip"]:
+                record("ip_change", k, entry, f"IP {entry['ip']} → {ip}")
+            if not entry.get("online", True):
+                entry["ip"] = ip or entry.get("ip")
+                record("device_online", k, entry, "back online")
+        else:
+            entry = {"ip": ip, "mac": mac, "vendor": dev.get("vendor"),
+                     "hostname": dev.get("hostname"), "first_seen": now,
+                     "online": True, "ports": None, "sessions": []}
+            kmap[k] = entry
+            record("new_device", k, entry, "new device")
 
-        if not seeded:
-            known["seeded"] = True
-            save_known(known)
-            notify("NetAudit monitoring started",
-                   f"Baseline established: {len(kmap)} device(s) on "
-                   f"{self.target}. You'll be alerted about changes.")
-            return
+        entry["ip"] = ip or entry.get("ip")
+        entry["online"] = True
+        entry["missed"] = 0
+        entry["last_seen"] = now
+        if mac and not entry.get("mac"):
+            entry["mac"] = mac
+        for f in ("hostname", "vendor"):
+            if dev.get(f):
+                entry[f] = dev[f]
+        if ip in ident:
+            prev = entry.get("ident") or {}
+            new = {f: v for f, v in ident[ip].items() if v}
+            entry["ident"] = {**prev, **new, "ts": now}
+        _open_session(entry, now)
 
-        save_known(known)
-        if new_events:
-            events.extend(new_events)
-            save_events(events)
-            self._notify_events(new_events)
+    # Drop IP-keyed twins of devices now known by MAC (older versions created
+    # one whenever a sweep missed a device's MAC). Labels/ports move along.
+    mac_ips = {kmap[k].get("ip") for k in seen if kmap[k].get("mac")}
+    for k in [k for k, e in kmap.items()
+              if not e.get("mac") and k == e.get("ip") and k in mac_ips and k not in seen]:
+        twin = next(m for m in seen if kmap[m].get("mac") and kmap[m].get("ip") == k)
+        old = kmap.pop(k)
+        kmap[twin]["first_seen"] = min(kmap[twin].get("first_seen") or now,
+                                       old.get("first_seen") or now)
+        rekeys.append((k, twin))
 
-    def _notify_events(self, events: list[dict]):
-        """Fire desktop notifications for a batch of change events."""
-        new_devs = [e for e in events if e["type"] == "new_device"]
-        others = [e for e in events if e["type"] != "new_device"]
+    for k, entry in kmap.items():
+        if k not in seen and (authoritative or scanner.in_target(target, entry.get("ip"))):
+            if entry.get("online", True):
+                entry["missed"] = entry.get("missed", 0) + 1
+                if entry["missed"] >= MISS_LIMIT:
+                    entry["online"] = False
+                    _close_session(entry, entry.get("last_seen") or now)
+                    record("device_offline", k, entry, "went offline")
+        _trim_sessions(entry, now)
 
-        if len(new_devs) == 1:
-            notify("⚠ New device on your network", new_devs[0]["label"],
-                   urgency="critical")
-        elif len(new_devs) > 1:
-            ips = ", ".join(e["ip"] for e in new_devs[:6])
-            extra = "" if len(new_devs) <= 6 else f" (+{len(new_devs)-6} more)"
-            notify(f"⚠ {len(new_devs)} new devices on your network", ips + extra,
-                   urgency="critical")
+    known["devices"] = kmap
+    known["updated"] = now
+    if not seeded:
+        known["seeded"] = True
+        known["seeded_at"] = now
+    elif not known.get("seeded_at"):
+        known["seeded_at"] = baseline_time(known)
+    save_known(known)
+    if events:
+        save_events(load_events() + events)
+    return events, seeded, rekeys
 
-        titles = {
-            "new_port": "⚠ New open port",
-            "mac_change": "⚠ MAC address changed",
-            "device_offline": "Device went offline",
-            "device_online": "Device back online",
-        }
-        urgencies = {"new_port": "critical", "mac_change": "critical",
-                     "device_offline": "normal", "device_online": "low"}
-        for e in others:
-            notify(titles.get(e["type"], "Network change"),
-                   f"{e['label']} — {e['detail']}",
-                   urgency=urgencies.get(e["type"], "normal"))
 
-    # -- introspection -----------------------------------------------------
+def baseline_time(known: dict) -> float | None:
+    """When the baseline was recorded. Devices first seen after it are "new".
+    Stores from before this field existed fall back to the earliest sighting
+    plus a 10-minute grace for the initial discovery."""
+    if known.get("seeded_at"):
+        return known["seeded_at"]
+    firsts = [e.get("first_seen") for e in known.get("devices", {}).values() if e.get("first_seen")]
+    return min(firsts) + 600 if firsts else None
 
-    def status(self) -> dict:
-        known = load_known()
-        devices = sorted(
-            known.get("devices", {}).values(),
-            key=lambda d: tuple(int(o) for o in (d.get("ip") or "0").split(".")
-                                if o.isdigit()) or (0,),
-        )
-        events = load_events()
-        return {
-            "running": self.running,
-            "target": self.target,
-            "interval": self.interval,
-            "scan_ports": self.scan_ports,
-            "last_check": self.last_check,
-            "last_error": self.last_error,
-            "checks": self.checks,
-            "seeded": known.get("seeded", False),
-            "device_count": len(devices),
-            "online_count": sum(1 for d in devices if d.get("online", True)),
-            "devices": devices,
-            "events": list(reversed(events[-30:])),   # newest first
-            "notify_available": shutil.which("notify-send") is not None,
-        }
 
-    def reset_baseline(self) -> dict:
-        """Forget all known devices and events; next sweep re-seeds silently."""
+def notify_events(events: list[dict]) -> None:
+    """Fire desktop notifications for a batch of change events."""
+    new_devs = [e for e in events if e["type"] == "new_device"]
+    others = [e for e in events if e["type"] not in ("new_device", "ip_change")]
+
+    if len(new_devs) == 1:
+        notify("⚠ New device on your network", new_devs[0]["label"],
+               urgency="critical")
+    elif len(new_devs) > 1:
+        ips = ", ".join(e["ip"] or "?" for e in new_devs[:6])
+        extra = "" if len(new_devs) <= 6 else f" (+{len(new_devs)-6} more)"
+        notify(f"⚠ {len(new_devs)} new devices on your network", ips + extra,
+               urgency="critical")
+
+    titles = {
+        "new_port": "⚠ New open port",
+        "mac_change": "⚠ MAC address changed",
+        "device_offline": "Device went offline",
+        "device_online": "Device back online",
+    }
+    urgencies = {"new_port": "critical", "mac_change": "critical",
+                 "device_offline": "normal", "device_online": "low"}
+    for e in others:
+        notify(titles.get(e["type"], "Network change"),
+               f"{e['label']} — {e['detail']}",
+               urgency=urgencies.get(e["type"], "normal"))
+
+
+def reset_baseline() -> dict:
+    """Forget all known devices and events; next sweep re-seeds silently."""
+    # Under STORE_LOCK so an in-flight sweep can't write the old baseline
+    # back after we delete it; it will load the empty store and re-seed.
+    with STORE_LOCK:
         for path in (KNOWN_FILE, EVENTS_FILE):
             try:
                 if os.path.exists(path):
                     os.remove(path)
             except OSError as exc:
                 return {"error": str(exc)}
-        return {"ok": True}
+        bump()
+    return {"ok": True}
