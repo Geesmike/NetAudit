@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime data — your network inventory, logs, caches.
+# Contains device MACs, open ports, your public IP, etc. Never commit.
+data/
+
+# OS cruft
+.DS_Store
+Thumbs.db
