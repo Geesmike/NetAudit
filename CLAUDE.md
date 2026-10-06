@@ -1,0 +1,145 @@
+# NetAudit — project context for Claude
+
+Local-network scanner + security auditor with a Flask web dashboard (a
+Fing-style device view). Defensive only: discovery, service/version detection,
+risk heuristics, CVE reporting. **Never add exploitation, brute-forcing, or
+payload delivery.**
+
+Claude launches from `/home/loso`; start NetAudit sessions from `~/netaudit`
+so this file loads at startup.
+
+## Commands
+
+```bash
+./run.sh                    # foreground (creates .venv on first run); Ctrl+C to stop
+./netaudit-ctl.sh start     # detached + opens browser; also: stop | toggle | status
+./run_tests.sh              # unittest suite in tests/ (stdlib only, ~0.01s)
+python3 -m py_compile *.py  # syntax check
+```
+
+Tests live in `tests/` (pure-logic, no network/nmap; nmap is stubbed via
+monkeypatched `subprocess.run`). Run them after changing
+`scanner`/`analysis`/`storage`/`devices`/`identify`/`oui`/`speedtest`. They
+cover the bugs this project has hit: scope lock, the `--open` host-drop (via
+`scan()`'s discovery+merge), the single-IP ports wipe (`_latest_scan_map`),
+MAC-key agreement between `monitor._key` and `devices.dev_key`, and CVE-cache
+offline fallback. NOT unit-tested: `app.py` endpoints and `_run_devscan`'s
+empty-host synthesis (importing `app` starts the `oui.ensure_db` thread) — and
+the whole UI (no JS engine here). Verify those in a browser / over HTTP.
+
+Dashboard: http://127.0.0.1:5000 (localhost-only). App-menu launchers in
+`~/.local/share/applications/netaudit*.desktop` both call `netaudit-ctl.sh`,
+which runs `setsid .venv/bin/python app.py` detached.
+
+## Setup prerequisites (host, need sudo)
+
+- `nmap` — the scan engine; nothing scans without it.
+- `python3-venv` (e.g. `python3.14-venv`) — `.venv` creation fails without it.
+- Running as **root** (`sudo ./.venv/bin/python app.py`) makes nmap default to
+  a SYN scan and fill in MAC/vendor itself. Unprivileged runs use a TCP-connect
+  scan and read MACs from the ARP table instead. (No OS detection either way —
+  `-O` is not used anywhere.)
+
+## Architecture
+
+Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
+`static/app.js`, `static/style.css`). Logic is split into focused modules:
+
+| Module | Responsibility |
+|--------|----------------|
+| `scanner.py` | nmap orchestration, XML parse, **scope validation** |
+| `analysis.py` | risk heuristics + CVE enrichment (CIRCL) + disk cache |
+| `monitor.py` | presence monitor, change events, desktop alerts |
+| `storage.py` | scan persistence + diffing |
+| `oui.py` | IEEE OUI MAC→vendor DB (downloaded once) |
+| `identify.py` | device-type/icon guessing |
+| `devices.py` | device inventory, labels, detail, ping, netinfo |
+| `speedtest.py` | internet speed test (Cloudflare, stdlib urllib) |
+
+## Gotchas (non-obvious, learned the hard way)
+
+- **Scope is hard-locked to private ranges** in `scanner.validate_target()`
+  (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 127/8). Public targets
+  raise `ScopeError`. This is a safety guarantee — keep it on every scan/ping
+  entry point.
+- **Discovery and port-scan are deliberately separate** (`scanner.scan`): a
+  single `nmap -sV --open` run drops hosts that have no open ports, so devices
+  like phones vanish. Always discover first, then merge ports onto the full
+  live-host list. Don't "simplify" this back into one nmap call.
+- **Three distinct scan flavors — keep them separate:**
+  (a) **Discovery-only** (`/api/discover` → `scanner.discover_detailed`, the
+  "Scan network" button): finds devices fast, NO port scan, upserts into the
+  known-devices store, never saved to history.
+  (b) **Full audit** (`/api/scan` → `scanner.scan`, the "Start scan" form):
+  discovery + `-sV` + CVE, saved to history for diffing.
+  (c) **Per-device** (`/api/device/<key>/scan` → `scanner.scan_known_hosts`,
+  the modal's "Scan ports"): `-Pn` host scan of one IP (finds ports even on
+  ping-dropping hosts), writes only `device_ports.json`, NOT history.
+- **`_latest_scan_map()` must ignore single-address scans** (target without
+  `/` or `-`). A single-IP scan becoming the ports fallback wipes every other
+  device's ports. Per-device results live in `device_ports.json`, keyed by the
+  SAME MAC key the card uses — on-demand scans set `host["mac"]` before
+  `record_host_ports`, or the store entry won't match on reopen.
+- **MACs without root** come from `scanner._arp_table()` (`ip neigh`), not nmap.
+- **Modern phones randomize their MAC**, so a device can reappear as "new"
+  after re-randomizing. `oui.is_locally_administered()` flags these.
+- **Router detection** keys on DNS (port 53) + vendor, not port 80/443 (too
+  common). See `identify.guess_type`.
+- **Device identity key** = MAC (lowercased) when available, else IP. Two
+  functions compute it — `monitor._key()` and `devices.dev_key()` — and they
+  MUST stay logically identical, or the monitor store, scan merge, and labels
+  won't line up.
+
+## Working-in-this-session gotchas (environment, not code)
+
+- **`pkill -f app.py` matches the Bash tool's own shell and kills it** (exit
+  144). To stop the server use `./netaudit-ctl.sh stop` or `fuser -k 5000/tcp`.
+- **A stale server on :5000 keeps serving OLD code** while a fresh `start`
+  fails with exit 1 — this produced a misleading "only 5 hosts, no MACs"
+  result once. After editing code: stop old server → confirm port free → then
+  test over HTTP.
+- **No passwordless sudo here.** Hand sudo steps to the user as `!`-prefixed
+  commands rather than running them.
+- **No JS engine (node) installed.** `app.js` can only be bracket/sanity
+  checked; UI changes need a real browser check.
+
+## Persistence (`data/`)
+
+`scans/<id>.json` (newest 100) · `known_devices.json` · `monitor_events.json`
+(newest 200) · `cve_cache.json` (7-day TTL) · `oui.json` (~1.4 MB, ~40k vendors)
+· `device_labels.json` · `device_ports.json` · `speedtest_last.json`
+· `netaudit.pid` + `netaudit.log`.
+
+`device_ports.json` is the per-device port store (`{key: {ports, severity, ts}}`),
+written by BOTH the full network scan and on-demand single-device scans
+(`/api/device/<key>/scan`). Device cards/detail read ports from it (falling back
+to the latest full scan), so scanning one device never wipes the others' ports.
+
+## External network calls (everything else is local)
+
+1. CIRCL `cve.circl.lu` — CVE lookup by CPE (cached; degrades offline). Note:
+   only the cache + offline fallback have been exercised, not a live hit.
+2. IEEE `standards-oui.ieee.org/oui/oui.csv` — one-time OUI download.
+3. `ipinfo.io/json` — public IP + ISP for the network panel (on demand).
+4. If the optional `vulners` NSE script is installed, nmap queries
+   vulners.com during a scan.
+5. `speed.cloudflare.com` — download/upload/latency for the speed test (on
+   demand; Cloudflare caps a single `__down` request so it loops ~25 MB
+   chunks within an ~8 s time box).
+
+Don't add external calls without flagging it — users expect this to stay local.
+
+## Conventions
+
+- Stdlib-only backend except Flask (`requirements.txt`). Keep it that way.
+- Every nmap/ping/scan path validates scope first.
+- Persistence must never break a scan: wrap writes so failures are swallowed.
+- **NSE scripts** (`scanner.SAFE_SCRIPTS`) are opt-in via `safe_scripts` on
+  `/api/scan` and `/api/device/<key>/scan`. Keep them **non-exploit and
+  non-brute-force** — never add brute/exploit scripts. Not all are nmap-"safe":
+  `ssl-enum-ciphers` is tagged "intrusive" (opens many connections) and
+  `http-server-header` is "version"; both are harmless. Output is captured per
+  port (`port["scripts"]`); `analysis` flags only weak-TLS and SMB-signing.
+- **Static assets are cache-busted** with `?v=<mtime>` (see `_asset_ver` in
+  app.py). After editing `app.js`/`style.css` a normal reload suffices; no
+  hard-reload needed.

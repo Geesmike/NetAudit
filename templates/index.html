@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetAudit — Local Network Security Audit</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ css_ver }}">
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>🛡️ NetAudit</h1>
+    <p class="tag">Your local network at a glance — devices, security &amp; speed</p>
+  </div>
+</header>
+
+<main class="wrap">
+
+  {% if not nmap_ok %}
+  <div class="banner error">
+    <strong>nmap is not installed.</strong> Run <code>sudo apt install nmap</code>, then reload.
+  </div>
+  {% endif %}
+
+  <!-- Network summary bar -->
+  <section id="netinfo" class="card netinfo">
+    <div class="net-grid" id="net-grid">
+      <div class="net-item"><div class="net-l">Network</div><div class="net-v" id="net-ssid">…</div></div>
+      <div class="net-item"><div class="net-l">Your IP</div><div class="net-v" id="net-ip">…</div></div>
+      <div class="net-item"><div class="net-l">Gateway</div><div class="net-v" id="net-gw">…</div></div>
+      <div class="net-item"><div class="net-l">Public IP</div><div class="net-v" id="net-pub">…</div></div>
+      <div class="net-item"><div class="net-l">ISP</div><div class="net-v" id="net-isp">…</div></div>
+      <div class="net-item"><div class="net-l">DNS</div><div class="net-v" id="net-dns">…</div></div>
+    </div>
+  </section>
+
+  <!-- Primary: devices -->
+  <section id="devices" class="card">
+    <div class="card-head">
+      <h2>📶 Devices</h2>
+      <span class="muted grow" id="dev-count"></span>
+      <button type="button" id="dev-rescan" {% if not nmap_ok %}disabled{% endif %}>Scan network</button>
+    </div>
+    <p class="muted hint-block" id="dev-hint">
+      <strong>Scan network</strong> finds devices quickly (no port scan). Tap a
+      device to see details, rename it, or run <strong>Scan ports</strong> on
+      just that one.
+    </p>
+    <div id="dev-grid" class="dev-grid"></div>
+  </section>
+
+  <!-- Internet speed -->
+  <section id="speedtest" class="card">
+    <div class="card-head">
+      <h2>🚀 Internet speed</h2>
+      <span class="muted grow" id="st-when"></span>
+      <button type="button" id="st-run">Run test</button>
+    </div>
+    <div class="st-grid">
+      <div class="stat"><div class="n" id="st-down">—</div><div class="l">↓ Mbps</div></div>
+      <div class="stat"><div class="n" id="st-up">—</div><div class="l">↑ Mbps</div></div>
+      <div class="stat"><div class="n" id="st-lat">—</div><div class="l">Latency ms</div></div>
+      <div class="stat"><div class="n" id="st-jit">—</div><div class="l">Jitter ms</div></div>
+    </div>
+    <p class="muted status-msg" id="st-status"></p>
+  </section>
+
+  <!-- Scan status / results (appear when a scan runs) -->
+  <section id="status" class="card hidden">
+    <div class="status-line">
+      <span class="spinner" id="spinner"></span>
+      <span id="status-text">Starting…</span>
+      <span id="elapsed" class="muted"></span>
+    </div>
+  </section>
+
+  <section id="summary" class="hidden">
+    <div class="sum-grid">
+      <div class="stat"><div class="n" id="s-hosts">0</div><div class="l">Hosts</div></div>
+      <div class="stat"><div class="n" id="s-ports">0</div><div class="l">Open ports</div></div>
+      <div class="stat"><div class="n" id="s-cves">0</div><div class="l">CVEs</div></div>
+      <div class="stat sev-critical"><div class="n" id="s-crit">0</div><div class="l">Critical</div></div>
+      <div class="stat sev-high"><div class="n" id="s-high">0</div><div class="l">High</div></div>
+      <div class="stat sev-medium"><div class="n" id="s-med">0</div><div class="l">Medium</div></div>
+    </div>
+    <div class="toolbar">
+      <button id="print-btn" class="ghost">🖨️ Print / PDF</button>
+      <button id="json-btn" class="ghost">⬇ JSON</button>
+      <span class="muted" id="scan-meta"></span>
+    </div>
+  </section>
+
+  <section id="results"></section>
+
+  <section id="empty" class="card hidden">
+    <p class="muted">No open ports or issues found on live hosts. 🎉</p>
+  </section>
+
+  <!-- Advanced tools: collapsed by default to keep the page clean -->
+  <details class="card tool">
+    <summary>🔍 Full security scan</summary>
+    <div class="tool-body">
+      <form id="scan-form">
+        <div class="row">
+          <label>Target
+            <input type="text" id="target" value="{{ suggest }}"
+                   placeholder="192.168.1.0/24, 192.168.1.5, or 192.168.1.1-50">
+          </label>
+          <label>Profile
+            <select id="profile">
+              {% for name, (desc, _args) in profiles.items() %}
+              <option value="{{ name }}" {% if name=='standard' %}selected{% endif %}>{{ name }} — {{ desc }}</option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+        <div class="row opts">
+          <label class="checkbox"><input type="checkbox" id="cve" checked> Look up CVEs</label>
+          <label class="checkbox"><input type="checkbox" id="scripts"> Safe scripts <span class="hint">(TLS/SMB/SSH · slower)</span></label>
+        </div>
+        <div class="actions wrap-actions">
+          <button type="button" id="scan-gw" class="ghost">Gateway only</button>
+          <button type="submit" id="go" {% if not nmap_ok %}disabled{% endif %}>Start scan</button>
+        </div>
+      </form>
+      <p class="scope-note">🔒 Private networks only (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10). Reports problems; never attacks.</p>
+    </div>
+  </details>
+
+  <details class="card tool monitor">
+    <summary>📡 Device monitor <span id="mon-state" class="pill sev-info">off</span></summary>
+    <div class="tool-body">
+      <p class="muted hint-block">
+        Sweeps the network on a schedule and pops a desktop alert when a device
+        appears, disappears, or opens a new port. The first sweep is silent.
+      </p>
+      <div class="row">
+        <label>Network to watch <input type="text" id="mon-target" value="{{ suggest }}"></label>
+        <label>Check every (minutes) <input type="text" id="mon-interval" value="5"></label>
+      </div>
+      <div class="row opts">
+        <label class="checkbox"><input type="checkbox" id="mon-scanports"> Track open ports <span class="hint">(deep · slower)</span></label>
+      </div>
+      <div class="actions wrap-actions">
+        <button type="button" id="mon-reset" class="ghost">Reset baseline</button>
+        <button type="button" id="mon-start">Start monitoring</button>
+        <button type="button" id="mon-stop" class="ghost hidden">Stop</button>
+      </div>
+      <p class="muted status-msg" id="mon-info">Not running.</p>
+      <div id="mon-events" class="mon-events hidden"></div>
+      <div id="mon-devices" class="mon-devices hidden"></div>
+    </div>
+  </details>
+
+  <details class="card tool">
+    <summary>🕑 Scan history</summary>
+    <div class="tool-body">
+      <div class="card-head">
+        <span class="muted grow">Compare two scans of the same target to see what changed.</span>
+        <button type="button" id="hist-refresh" class="ghost">Refresh</button>
+      </div>
+      <div class="row">
+        <label>Older <select id="hist-base"></select></label>
+        <label>Newer <select id="hist-head"></select></label>
+      </div>
+      <div class="actions wrap-actions"><button type="button" id="hist-diff">Compare</button></div>
+      <div id="hist-list" class="hist-list"></div>
+      <div id="diff-out" class="diff-out hidden"></div>
+    </div>
+  </details>
+
+  <!-- Device detail modal -->
+  <div id="dev-modal" class="modal hidden">
+    <div class="modal-box">
+      <button type="button" class="modal-close" id="modal-close" aria-label="Close">×</button>
+      <div class="modal-head">
+        <span class="modal-icon" id="md-icon">❓</span>
+        <div class="modal-head-body">
+          <input type="text" id="md-name" class="md-name" placeholder="Device name">
+          <div class="muted" id="md-sub"></div>
+        </div>
+      </div>
+      <div class="md-facts" id="md-facts"></div>
+      <div class="md-fields">
+        <label class="md-field">Type <select id="md-type"></select></label>
+        <label class="md-field">Notes <textarea id="md-notes" rows="2" placeholder="e.g. kids' tablet"></textarea></label>
+      </div>
+      <div class="md-actions">
+        <button type="button" id="md-save">Save</button>
+        <button type="button" id="md-scan" class="ghost">Scan ports</button>
+        <button type="button" id="md-ping" class="ghost">Ping</button>
+      </div>
+      <label class="checkbox md-scripts-row"><input type="checkbox" id="md-scripts"> include safe scripts (slower)</label>
+      <div class="md-status">
+        <span class="muted" id="md-scan-out"></span>
+        <span class="muted" id="md-ping-out"></span>
+      </div>
+      <div class="md-ports" id="md-ports"></div>
+      <div class="md-events" id="md-events"></div>
+    </div>
+  </div>
+
+</main>
+
+<footer class="wrap muted">NetAudit · defensive network assessment · results are advisory.</footer>
+
+<script>window.NETAUDIT = { vulnersOk: {{ 'true' if vulners_ok else 'false' }} };</script>
+<script src="{{ url_for('static', filename='app.js') }}?v={{ js_ver }}"></script>
+</body>
+</html>
