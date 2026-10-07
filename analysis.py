@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +30,15 @@ SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 CVE_CACHE_FILE = os.path.join(DATA_DIR, "cve_cache.json")
 CVE_CACHE_TTL = 7 * 24 * 3600   # re-check a CPE's CVEs after 7 days
+
+# Opt-in exploitation-prioritization feeds (CISA KEV + FIRST EPSS). Both are
+# keyless, read-only, and cached ~1 day; they degrade to stale/empty offline.
+KEV_CACHE_FILE = os.path.join(DATA_DIR, "kev_cache.json")
+EPSS_CACHE_FILE = os.path.join(DATA_DIR, "epss_cache.json")
+KEV_EPSS_TTL = 24 * 3600
+KEV_URL = ("https://www.cisa.gov/sites/default/files/feeds/"
+           "known_exploited_vulnerabilities.json")
+EPSS_URL = "https://api.first.org/data/v1/epss"
 
 # ---------------------------------------------------------------------------
 # Heuristic rules: service/port -> (severity, title, advice)
@@ -73,6 +84,38 @@ _DATABASES = {
     11211:("high", "Memcached", "No auth, usable for DDoS amplification. Bind to localhost, disable UDP."),
     1433: ("high", "MS SQL Server", "Database exposed. Restrict by firewall, require strong auth, keep patched."),
 }
+
+
+# Weak SSH primitives (SHA-1 key exchange, CBC ciphers, MD5/SHA-1 MACs, DSA/RSA-SHA1
+# host keys, arcfour, 3des). Read straight from nmap's ssh2-enum-algos output.
+_WEAK_SSH = ("diffie-hellman-group1-sha1", "diffie-hellman-group-exchange-sha1",
+             "ssh-dss", "ssh-rsa", "rsa-sha", "hmac-md5", "hmac-sha1", "hmac-sha1-96",
+             "arcfour", "3des-cbc", "-cbc", "umac-64")
+
+
+def _ssh_weak(out: str) -> bool:
+    return any(w in out for w in _WEAK_SSH)
+
+
+def _ssl_cert_findings(out: str) -> list[tuple[str, str, str]]:
+    """Flag self-signed and expired certs from nmap's ssl-cert output. Read-only."""
+    found = []
+    if "self-signed" in out or "self signed" in out:
+        found.append(("low", "Self-signed TLS certificate",
+            "The certificate isn't signed by a trusted CA, so clients can't verify "
+            "the device's identity. Fine for internal-only use; otherwise use an "
+            "internal CA or a free cert (Let's Encrypt)."))
+    m = re.search(r"not valid after:\s*([0-9]{4}-[0-9]{2}-[0-9]{2}t[0-9:]+)", out)
+    if m:
+        try:
+            exp = datetime.strptime(m.group(1), "%Y-%m-%dt%H:%M:%S").replace(tzinfo=timezone.utc)
+            if exp < datetime.now(timezone.utc):
+                found.append(("medium", "Expired TLS certificate",
+                    f"The certificate expired on {m.group(1).split('t')[0]}. Clients will "
+                    "warn or refuse to connect. Renew it."))
+        except ValueError:
+            pass
+    return found
 
 
 def analyse_host(host: dict, enrich_cve: bool = False) -> dict:
@@ -124,6 +167,14 @@ def analyse_host(host: dict, enrich_cve: bool = False) -> dict:
                     "signing" in out and ("disabled" in out or "not required" in out):
                 add("medium", "SMB message signing not enforced",
                     "Enable SMB signing to resist tampering and relay attacks.")
+            if sid == "ssh2-enum-algos" and _ssh_weak(out):
+                add("medium", "Weak SSH algorithms offered",
+                    "This SSH service offers outdated key-exchange, cipher or MAC "
+                    "algorithms (SHA-1 KEX, CBC ciphers, HMAC-MD5/SHA-1, or DSA keys). "
+                    "Restrict KexAlgorithms/Ciphers/MACs to modern options in sshd_config.")
+            if sid == "ssl-cert":
+                for sv, title, advice in _ssl_cert_findings(out):
+                    add(sv, title, advice)
 
         # CVE enrichment via CIRCL for detected CPEs
         if enrich_cve:
@@ -158,9 +209,12 @@ def analyse_host(host: dict, enrich_cve: bool = False) -> dict:
     return host
 
 
-def analyse(result: dict, enrich_cve: bool = False) -> dict:
+def analyse(result: dict, enrich_cve: bool = False,
+            prioritize: bool = False) -> dict:
     for host in result.get("hosts", []):
         analyse_host(host, enrich_cve=enrich_cve)
+    if prioritize:
+        apply_prioritization(result)   # KEV/EPSS: opt-in, may raise severity
     result["summary"] = summarise(result)
     return result
 
@@ -169,15 +223,18 @@ def summarise(result: dict) -> dict:
     counts = {k: 0 for k in SEVERITY_ORDER}
     total_ports = 0
     total_cves = 0
+    kev_cves = 0
     for host in result.get("hosts", []):
         for port in host.get("ports", []):
             total_ports += 1
             counts[port.get("severity", "info")] += 1
             total_cves += len(port.get("cves", []))
+            kev_cves += sum(1 for c in port.get("cves", []) if c.get("kev"))
     return {
         "hosts": len(result.get("hosts", [])),
         "open_ports": total_ports,
         "cves": total_cves,
+        "kev_cves": kev_cves,
         "by_severity": counts,
     }
 
@@ -292,3 +349,146 @@ def cve_lookup_cpe(cpe: str, limit: int = 8, timeout: int = 8) -> list[dict]:
     if cached:
         return cached["cves"]
     return []
+
+
+# ---------------------------------------------------------------------------
+# Exploitation prioritization — CISA KEV + FIRST EPSS (opt-in, keyless).
+#
+# KEV lists CVEs CISA has confirmed are exploited in the wild; EPSS gives each
+# CVE a probability of exploitation in the next 30 days. Together they let a
+# genuinely-attacked CVE outrank a theoretically-severe one nobody exploits.
+# Both are cached ~1 day and degrade to stale/empty offline, so a scan never
+# hard-fails on them. These are the ONLY calls gated behind the prioritize
+# flag; by default NetAudit never contacts CISA or FIRST.
+# ---------------------------------------------------------------------------
+
+def _read_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: str, obj) -> None:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def load_kev(timeout: int = 15) -> dict:
+    """{cve_id: {due_date, ransomware, name}} from CISA's KEV catalog."""
+    cache = _read_json(KEV_CACHE_FILE) or {}
+    if cache.get("kev") and (time.time() - cache.get("ts", 0)) < KEV_EPSS_TTL:
+        return cache["kev"]
+    try:
+        req = urllib.request.Request(KEV_URL, headers={"User-Agent": "NetAudit/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        kev = {}
+        for v in data.get("vulnerabilities", []):
+            cid = v.get("cveID")
+            if cid:
+                kev[cid] = {
+                    "due_date": v.get("dueDate"),
+                    "ransomware": (v.get("knownRansomwareCampaignUse") or "").lower() == "known",
+                    "name": (v.get("vulnerabilityName") or "")[:200],
+                }
+        _write_json(KEV_CACHE_FILE, {"ts": time.time(), "kev": kev})
+        return kev
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return cache.get("kev", {}) if cache else {}
+
+
+def epss_lookup(cve_ids: list[str], timeout: int = 15) -> dict:
+    """{cve_id: {epss, percentile}} from FIRST's EPSS API, cached per CVE."""
+    cache = _read_json(EPSS_CACHE_FILE) or {}
+    now = time.time()
+    need = [c for c in set(cve_ids)
+            if not (cache.get(c) and now - cache[c].get("ts", 0) < KEV_EPSS_TTL)]
+    fetched = False
+    for i in range(0, len(need), 100):      # API caps the CVE list per call
+        batch = need[i:i + 100]
+        try:
+            url = EPSS_URL + "?cve=" + urllib.parse.quote(",".join(batch), safe=",")
+            req = urllib.request.Request(url, headers={"User-Agent": "NetAudit/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            seen = set()
+            for d in data.get("data", []):
+                cid = d.get("cve")
+                if not cid:
+                    continue
+                seen.add(cid)
+                cache[cid] = {"ts": now, "epss": float(d.get("epss") or 0),
+                              "percentile": float(d.get("percentile") or 0)}
+            # CVEs EPSS doesn't score: cache a zero so we don't re-query each scan.
+            for c in batch:
+                if c not in seen:
+                    cache[c] = {"ts": now, "epss": 0.0, "percentile": 0.0}
+            fetched = True
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
+    if fetched:
+        _write_json(EPSS_CACHE_FILE, cache)
+    return {c: {"epss": cache[c]["epss"], "percentile": cache[c]["percentile"]}
+            for c in cve_ids if c in cache}
+
+
+def _priority_floor(kev_hit: dict | None, epss: float) -> str:
+    """Severity a CVE earns from real-world exploitation, independent of CVSS."""
+    if kev_hit:
+        return "critical"          # confirmed exploited in the wild
+    if epss >= 0.5:
+        return "high"              # >=50% chance of exploitation in 30 days
+    if epss >= 0.1:
+        return "medium"
+    return "info"
+
+
+def apply_prioritization(result: dict) -> dict:
+    """
+    Enrich every CVE with KEV + EPSS and let real-world exploitation raise
+    severity. Only ever RAISES severity (a KEV/high-EPSS CVE can't lower a
+    port already flagged critical), so it's safe to run after analyse_host.
+    """
+    ids = sorted({c["id"] for h in result.get("hosts", [])
+                  for p in h.get("ports", [])
+                  for c in p.get("cves", []) if c.get("id")})
+    if not ids:
+        return result
+    kev = load_kev()
+    epss = epss_lookup(ids)
+
+    for host in result.get("hosts", []):
+        for port in host.get("ports", []):
+            psev = port.get("severity", "info")
+            for c in port.get("cves", []):
+                hit = kev.get(c.get("id"))
+                e = epss.get(c.get("id"), {})
+                prob = e.get("epss", 0.0)
+                c["kev"] = bool(hit)
+                if hit:
+                    c["kev_due"] = hit.get("due_date")
+                    c["kev_ransomware"] = hit.get("ransomware", False)
+                c["epss"] = round(prob, 4)
+                c["epss_pct"] = round(e.get("percentile", 0.0), 4)
+                # Priority blends severity, confirmed exploitation and likelihood.
+                c["priority"] = round((c.get("cvss") or 0) * 10
+                                      + (40 if hit else 0) + min(30.0, prob * 30), 1)
+                floor = _priority_floor(hit, prob)
+                if SEVERITY_ORDER[floor] > SEVERITY_ORDER[psev]:
+                    psev = floor
+            port["severity"] = psev
+            port["cves"] = sorted(
+                port.get("cves", []),
+                key=lambda c: (c.get("priority") if c.get("priority") is not None
+                               else (c.get("cvss") or 0)), reverse=True)
+        host["severity"] = _max_sev([p.get("severity", "info")
+                                     for p in host.get("ports", [])])
+    return result

@@ -3,315 +3,321 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NetAudit</title>
+  <meta name="color-scheme" content="dark">
+  <title>netaudit</title>
+  <link rel="preload" href="{{ url_for('static', filename='fonts/JetBrainsMono-wght.ttf') }}" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="{{ url_for('static', filename='fonts/DepartureMono-Regular.woff2') }}" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v={{ css_ver }}">
 </head>
 <body>
-<header>
-  <div class="wrap head-row">
-    <div class="brand">
-      <h1>🛡️ NetAudit</h1>
-      <p class="tag">Live view of your network: devices, security &amp; speed</p>
-    </div>
-    <div class="live" id="live">
-      <span class="live-dot" id="live-dot"></span>
-      <span id="live-text">Connecting…</span>
-      <button type="button" id="sweep-now" {% if not nmap_ok %}disabled{% endif %}>Scan now</button>
-    </div>
-  </div>
+
+<header class="topbar">
+  <span class="logo">netaudit</span>
+  <span class="live"><span class="live-dot" id="live-dot" aria-hidden="true"></span><span id="live-text">connecting…</span></span>
+  <button type="button" id="sweep-now" class="primary" {% if not nmap_ok %}disabled{% endif %}><kbd>s</kbd> scan now</button>
 </header>
 
 <main class="wrap">
 
   {% if not nmap_ok %}
-  <div class="banner error">
-    <strong>nmap is not installed.</strong> Run <code>sudo apt install nmap</code>, then reload.
-  </div>
+  <p class="banner err">[ERR] nmap isn't installed, so nothing can be scanned. Run <code>sudo apt install nmap</code>, then reload.</p>
   {% endif %}
-  <div class="banner warn hidden" id="conn-lost">
-    <strong>Lost connection to NetAudit.</strong> Retrying… (is the app still running?)
-  </div>
+  <p class="banner warn hidden" id="conn-lost" role="status">[WARN] can't reach netaudit. Retrying every few seconds. If this stays, start it again from the app menu.</p>
 
-  <!-- Network summary bar -->
-  <section id="netinfo" class="card netinfo">
-    <div class="net-grid" id="net-grid">
-      <div class="net-item"><div class="net-l">Network</div><div class="net-v" id="net-ssid">…</div></div>
-      <div class="net-item"><div class="net-l">Your IP</div><div class="net-v" id="net-ip">…</div></div>
-      <div class="net-item"><div class="net-l">Gateway</div><div class="net-v" id="net-gw">…</div></div>
-      <div class="net-item"><div class="net-l">Public IP</div><div class="net-v" id="net-pub">…</div></div>
-      <div class="net-item"><div class="net-l">ISP</div><div class="net-v" id="net-isp">…</div></div>
-      <div class="net-item"><div class="net-l">DNS</div><div class="net-v" id="net-dns">…</div></div>
-    </div>
+  <!-- Hero: a prompt, the network's name, and the status in one sentence -->
+  <section class="hero">
+    <p class="prompt"><span class="p-user">{{ user }}@netaudit</span>:<span class="p-path">~</span>$ <span class="p-cmd">watch --live</span><span class="cursor" aria-hidden="true"></span></p>
+    <h1 class="ssid" id="net-ssid">your network</h1>
+    <p class="summary" id="summary-line">scanning for devices…</p>
+    <dl class="facts">
+      <div><dt>ip</dt><dd id="net-ip">…</dd></div>
+      <div><dt>gw</dt><dd id="net-gw">…</dd></div>
+      <div><dt>wan</dt><dd id="net-pub">…</dd></div>
+      <div><dt>isp</dt><dd id="net-isp">…</dd></div>
+      <div><dt>dns</dt><dd id="net-dns">…</dd></div>
+    </dl>
   </section>
 
-  <!-- At-a-glance tiles -->
-  <section class="tiles" id="tiles">
-    <button type="button" class="tile" data-go="online">
-      <span class="tile-l">Devices online</span>
-      <span class="tile-n" id="t-online">–</span>
-      <span class="tile-s" id="t-online-s"></span>
-    </button>
-    <button type="button" class="tile" data-go="security">
-      <span class="tile-l">Security</span>
-      <span class="tile-n" id="t-grade">–</span>
-      <span class="tile-s" id="t-grade-s"></span>
-    </button>
-    <button type="button" class="tile" data-go="issues">
-      <span class="tile-l">Open ports</span>
-      <span class="tile-n" id="t-ports">–</span>
-      <span class="tile-s" id="t-ports-s"></span>
-    </button>
-    <button type="button" class="tile" data-go="speed">
-      <span class="tile-l">Internet</span>
-      <span class="tile-n" id="t-speed">–</span>
-      <span class="tile-s" id="t-speed-s"></span>
-    </button>
-  </section>
-
-  <!-- Devices -->
-  <section id="devices" class="card">
-    <div class="card-head">
-      <h2>📶 Devices</h2>
-      <span class="muted grow" id="dev-count"></span>
-      <a class="btn ghost small" href="/api/devices.csv" download>⬇ CSV</a>
-    </div>
-    <div class="dev-toolbar">
-      <input type="search" id="dev-q" placeholder="Search name, IP, MAC, vendor, model…" aria-label="Search devices">
-      <div class="chips" id="dev-filters" role="group" aria-label="Filter devices">
-        <button type="button" class="chip on" data-f="all">All</button>
-        <button type="button" class="chip" data-f="online">Online</button>
-        <button type="button" class="chip" data-f="offline">Offline</button>
-        <button type="button" class="chip" data-f="new">New</button>
-        <button type="button" class="chip" data-f="issues">Issues</button>
+  <!-- Hosts: an htop-style table with 24 h presence bars -->
+  <section class="pane hosts" id="devices" aria-labelledby="hosts-title">
+    <h2 class="pane-title" id="hosts-title">hosts</h2>
+    <div class="hosts-tools">
+      <label class="search"><span aria-hidden="true">/</span>
+        <input type="search" id="dev-q" placeholder="filter by name, ip, mac, maker…" aria-label="Filter devices">
+      </label>
+      <div class="filters" id="dev-filters" role="group" aria-label="Show">
+        <button type="button" class="on" data-f="all" aria-pressed="true">all</button>
+        <button type="button" data-f="online" aria-pressed="false">up</button>
+        <button type="button" data-f="offline" aria-pressed="false">away</button>
+        <button type="button" data-f="new" aria-pressed="false">new</button>
+        <button type="button" data-f="issues" aria-pressed="false">risky</button>
       </div>
-      <select id="dev-sort" aria-label="Sort devices">
-        <option value="status">Sort: status</option>
-        <option value="name">Sort: name</option>
-        <option value="ip">Sort: IP</option>
-        <option value="seen">Sort: last seen</option>
-        <option value="type">Sort: type</option>
-      </select>
+      <label class="sort">sort
+        <select id="dev-sort" aria-label="Sort by">
+          <option value="status">state</option>
+          <option value="name">name</option>
+          <option value="ip">ip</option>
+          <option value="seen">last seen</option>
+          <option value="type">kind</option>
+        </select>
+      </label>
+      <a class="cmdlink" href="/api/devices.csv" download>export csv</a>
     </div>
-    <div id="dev-grid" class="dev-grid"></div>
-    <p class="muted empty-msg hidden" id="dev-empty"></p>
+    <div class="thead" aria-hidden="true">
+      <span>state</span><span>name</span><span class="c-ip">ip</span>
+      <span class="c-ph" id="axis"></span><span class="c-ports">ports</span><span class="c-risk">risk</span>
+    </div>
+    <div class="tbody" id="dev-grid"></div>
+    <p class="empty-msg hidden" id="dev-empty"></p>
+    <p class="legend"><span class="g">█</span> online <span class="d">·</span> away <span class="u">░</span> before tracking started</p>
   </section>
 
-  <div class="two-col">
-    <section id="security" class="card">
-      <div class="card-head">
-        <h2>🔐 Security</h2>
-        <span class="muted grow" id="sec-sub"></span>
-      </div>
+  <div class="split">
+    <section class="pane" id="security" aria-labelledby="sec-title">
+      <h2 class="pane-title" id="sec-title">alerts</h2>
+      <p class="pane-sub"><span class="grade" id="sec-grade"></span> <span id="sec-sub"></span></p>
       <div id="sec-list" class="feed"></div>
     </section>
 
-    <section id="activity" class="card">
-      <div class="card-head">
-        <h2>📜 Activity</h2>
-        <select id="act-filter" class="grow-select" aria-label="Filter activity">
-          <option value="all">All changes</option>
-          <option value="new_device">New devices</option>
-          <option value="presence">Online / offline</option>
-          <option value="new_port">New ports</option>
-          <option value="identity">IP / MAC changes</option>
-        </select>
-      </div>
-      <div id="act-list" class="feed"></div>
+    <section class="pane" id="activity" aria-labelledby="act-title">
+      <h2 class="pane-title" id="act-title">log</h2>
+      <p class="pane-sub">
+        <label class="sort">show
+          <select id="act-filter" aria-label="Show log entries">
+            <option value="all">everything</option>
+            <option value="new_device">new devices</option>
+            <option value="presence">joins and leaves</option>
+            <option value="new_port">new open ports</option>
+            <option value="identity">address changes</option>
+          </select>
+        </label>
+      </p>
+      <div id="act-list" class="feed log"></div>
     </section>
   </div>
 
   <!-- Internet speed -->
-  <section id="speedtest" class="card">
-    <div class="card-head">
-      <h2>🚀 Internet speed</h2>
-      <span class="muted grow" id="st-when"></span>
-      <button type="button" id="st-run">Run test</button>
+  <section class="pane speed" id="speedtest" aria-labelledby="st-title">
+    <h2 class="pane-title" id="st-title">internet</h2>
+    <div class="speed-row">
+      <p><span class="k">down</span> <span class="fig" id="st-down">–</span> <span class="u">Mbps</span></p>
+      <p><span class="k">up</span> <span class="fig" id="st-up">–</span> <span class="u">Mbps</span></p>
+      <p><span class="k">ping</span> <span class="fig" id="st-lat">–</span> <span class="u">ms</span></p>
+      <p><span class="k">jitter</span> <span class="fig" id="st-jit">–</span> <span class="u">ms</span></p>
+      <p class="spark-wrap hidden" id="st-hist"><span class="k">history</span> <span class="spark" id="st-spark"></span> <span class="u" id="st-hist-range"></span></p>
     </div>
-    <div class="st-grid">
-      <div class="stat"><div class="n" id="st-down">—</div><div class="l">↓ Mbps</div></div>
-      <div class="stat"><div class="n" id="st-up">—</div><div class="l">↑ Mbps</div></div>
-      <div class="stat"><div class="n" id="st-lat">—</div><div class="l">Latency ms</div></div>
-      <div class="stat"><div class="n" id="st-jit">—</div><div class="l">Jitter ms</div></div>
+    <div class="speed-foot">
+      <span class="dim" id="st-when"></span>
+      <button type="button" id="st-run"><kbd>t</kbd> test speed</button>
     </div>
-    <div class="spark-wrap hidden" id="st-hist">
-      <div class="spark-head muted"><span>Download history</span><span id="st-hist-range"></span></div>
-      <svg id="st-spark" class="spark" viewBox="0 0 300 48" preserveAspectRatio="none" role="img" aria-label="Download speed history"></svg>
-    </div>
-    <p class="muted status-msg" id="st-status"></p>
+    <p class="dim status-msg" id="st-status" role="status"></p>
   </section>
 
-  <!-- Full security scan -->
-  <details class="card tool" id="scan-tool">
-    <summary>🔍 Full security scan</summary>
-    <div class="tool-body">
-      <p class="muted hint-block">
-        Ports are already refreshed in the background, one device at a time.
-        Run a full scan for a complete report you can print or compare later.
-      </p>
-      <form id="scan-form">
+  <!-- Commands -->
+  <div class="cmds">
+    <details class="cmd" id="scan-tool">
+      <summary><span class="ps">$</span> netaudit scan --full <span class="dim"># everything at once, printable report</span></summary>
+      <div class="cmd-body">
+        <p class="dim">Open ports are already re-checked in the background, one device per sweep.
+          Run a full scan for a complete report you can print or compare later.</p>
+        <form id="scan-form">
+          <div class="row">
+            <label>target
+              <input type="text" id="target" value="{{ suggest }}"
+                     placeholder="192.168.1.0/24, 192.168.1.5, or 192.168.1.1-50">
+            </label>
+            <label>depth
+              <select id="profile">
+                {% for name, (desc, _args) in profiles.items() %}
+                <option value="{{ name }}" {% if name=='standard' %}selected{% endif %}>{{ name }}: {{ desc }}</option>
+                {% endfor %}
+              </select>
+            </label>
+          </div>
+          <div class="row opts">
+            <label class="check"><input type="checkbox" id="cve" checked> look up known vulnerabilities</label>
+            <label class="check"><input type="checkbox" id="scripts"> check TLS, SMB and SSH settings <span class="dim">(slower)</span></label>
+            <label class="check"><input type="checkbox" id="prioritize"> rank by real-world exploitation <span class="dim">(CISA KEV + FIRST EPSS)</span></label>
+          </div>
+          <div class="actions">
+            <button type="submit" id="go" class="primary" {% if not nmap_ok %}disabled{% endif %}>run full scan</button>
+            <button type="button" id="scan-gw">scan router only</button>
+          </div>
+        </form>
+        <p class="dim scope-note">Private networks only: 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10.
+          netaudit reports problems and never attacks. "Rank by real-world exploitation"
+          is the only option that leaves your network: it queries cisa.gov and first.org
+          for exploitation data (cached ~1 day).</p>
+
+        <div id="status" class="scan-status hidden" role="status">
+          <span class="spinner" id="spinner" aria-hidden="true"></span>
+          <span id="status-text">starting…</span>
+          <span id="elapsed" class="dim"></span>
+        </div>
+
+        <div id="summary" class="hidden">
+          <dl class="sum-grid">
+            <div><dt>hosts</dt><dd id="s-hosts">0</dd></div>
+            <div><dt>open ports</dt><dd id="s-ports">0</dd></div>
+            <div><dt>known vulns</dt><dd id="s-cves">0</dd></div>
+            <div class="sev-critical"><dt>critical</dt><dd id="s-crit">0</dd></div>
+            <div class="sev-high"><dt>high</dt><dd id="s-high">0</dd></div>
+            <div class="sev-medium"><dt>medium</dt><dd id="s-med">0</dd></div>
+          </dl>
+          <div class="actions toolbar">
+            <button type="button" id="print-btn">print / save pdf</button>
+            <button type="button" id="json-btn">download json</button>
+            <span class="dim" id="scan-meta"></span>
+          </div>
+        </div>
+
+        <div id="results"></div>
+        <p id="empty" class="dim hidden">No open ports or problems found on any device.</p>
+      </div>
+    </details>
+
+    <details class="cmd">
+      <summary><span class="ps">$</span> netaudit history <span class="dim"># compare two full scans</span></summary>
+      <div class="cmd-body">
         <div class="row">
-          <label>Target
-            <input type="text" id="target" value="{{ suggest }}"
-                   placeholder="192.168.1.0/24, 192.168.1.5, or 192.168.1.1-50">
-          </label>
-          <label>Profile
-            <select id="profile">
-              {% for name, (desc, _args) in profiles.items() %}
-              <option value="{{ name }}" {% if name=='standard' %}selected{% endif %}>{{ name }}: {{ desc }}</option>
-              {% endfor %}
-            </select>
-          </label>
+          <label>older <select id="hist-base"></select></label>
+          <label>newer <select id="hist-head"></select></label>
         </div>
-        <div class="row opts">
-          <label class="checkbox"><input type="checkbox" id="cve" checked> Look up CVEs</label>
-          <label class="checkbox"><input type="checkbox" id="scripts"> Safe scripts <span class="hint">(TLS/SMB/SSH · slower)</span></label>
+        <div class="actions">
+          <button type="button" id="hist-diff" class="primary">compare</button>
+          <button type="button" id="hist-refresh">reload list</button>
         </div>
-        <div class="actions wrap-actions">
-          <button type="button" id="scan-gw" class="ghost">Gateway only</button>
-          <button type="submit" id="go" {% if not nmap_ok %}disabled{% endif %}>Start scan</button>
-        </div>
-      </form>
-      <p class="scope-note">🔒 Private networks only (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10). Reports problems; never attacks.</p>
-
-      <div id="status" class="status-card hidden">
-        <div class="status-line">
-          <span class="spinner" id="spinner"></span>
-          <span id="status-text">Starting…</span>
-          <span id="elapsed" class="muted"></span>
-        </div>
+        <div id="hist-list" class="hist-list"></div>
+        <div id="diff-out" class="diff-out hidden"></div>
       </div>
+    </details>
 
-      <div id="summary" class="hidden">
-        <div class="sum-grid">
-          <div class="stat"><div class="n" id="s-hosts">0</div><div class="l">Hosts</div></div>
-          <div class="stat"><div class="n" id="s-ports">0</div><div class="l">Open ports</div></div>
-          <div class="stat"><div class="n" id="s-cves">0</div><div class="l">CVEs</div></div>
-          <div class="stat sev-critical"><div class="n" id="s-crit">0</div><div class="l">Critical</div></div>
-          <div class="stat sev-high"><div class="n" id="s-high">0</div><div class="l">High</div></div>
-          <div class="stat sev-medium"><div class="n" id="s-med">0</div><div class="l">Medium</div></div>
-        </div>
-        <div class="toolbar">
-          <button type="button" id="print-btn" class="ghost">🖨️ Print / PDF</button>
-          <button type="button" id="json-btn" class="ghost">⬇ JSON</button>
-          <span class="muted" id="scan-meta"></span>
-        </div>
+    <details class="cmd" id="settings-tool">
+      <summary><span class="ps">$</span> netaudit config <span class="dim" id="set-state"></span></summary>
+      <div class="cmd-body">
+        <form id="set-form">
+          <div class="row opts">
+            <label class="check"><input type="checkbox" id="set-live"> keep watching the network in the background</label>
+            <label class="check"><input type="checkbox" id="set-alerts"> desktop alerts <span class="dim" id="set-notify-hint"></span></label>
+          </div>
+          <div class="row">
+            <label>network to watch
+              <input type="text" id="set-target" placeholder="auto">
+            </label>
+            <label>sweep every
+              <select id="set-interval">
+                <option value="60">1 min</option>
+                <option value="120">2 min</option>
+                <option value="300">5 min</option>
+                <option value="600">10 min</option>
+                <option value="900">15 min</option>
+                <option value="1800">30 min</option>
+              </select>
+            </label>
+          </div>
+          <div class="row opts">
+            <label class="check"><input type="checkbox" id="set-ports"> re-check open ports in the background <span class="dim">(one device per sweep)</span></label>
+          </div>
+          <div class="row">
+            <label>re-check each device's ports every
+              <select id="set-port-hours">
+                <option value="6">6 h</option>
+                <option value="12">12 h</option>
+                <option value="24">24 h</option>
+                <option value="72">3 days</option>
+                <option value="168">week</option>
+              </select>
+            </label>
+            <label>forget departed private-mac devices after
+              <select id="set-forget">
+                <option value="0">never</option>
+                <option value="1">1 day</option>
+                <option value="3">3 days</option>
+                <option value="7">7 days</option>
+                <option value="30">30 days</option>
+              </select>
+            </label>
+          </div>
+          <div class="actions">
+            <button type="submit" id="set-save" class="primary">save config</button>
+            <button type="button" id="set-reset" class="danger">start new baseline</button>
+          </div>
+          <p class="dim status-msg" id="set-msg" role="status"></p>
+        </form>
       </div>
+    </details>
+  </div>
 
-      <div id="results"></div>
-      <p id="empty" class="muted hidden">No open ports or issues found on live hosts. 🎉</p>
-    </div>
-  </details>
-
-  <details class="card tool">
-    <summary>🕑 Scan history</summary>
-    <div class="tool-body">
-      <div class="card-head">
-        <span class="muted grow">Compare two full scans of the same target to see what changed.</span>
-        <button type="button" id="hist-refresh" class="ghost">Refresh</button>
+  <!-- Device inspector: side pane -->
+  <div id="dev-modal" class="drawer-wrap hidden">
+    <div class="drawer-scrim" id="drawer-scrim"></div>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="md-name">
+      <div class="drawer-head">
+        <span class="ps">$ inspect</span>
+        <button type="button" class="drawer-close" id="modal-close" aria-label="Close"><kbd>esc</kbd></button>
       </div>
-      <div class="row">
-        <label>Older <select id="hist-base"></select></label>
-        <label>Newer <select id="hist-head"></select></label>
+      <div class="drawer-title">
+        <span class="drawer-icon" id="md-icon" aria-hidden="true"></span>
+        <input type="text" id="md-name" class="md-name" aria-label="Device name">
       </div>
-      <div class="actions wrap-actions"><button type="button" id="hist-diff">Compare</button></div>
-      <div id="hist-list" class="hist-list"></div>
-      <div id="diff-out" class="diff-out hidden"></div>
-    </div>
-  </details>
-
-  <details class="card tool" id="settings-tool">
-    <summary>⚙️ Settings <span id="set-state" class="pill count">…</span></summary>
-    <div class="tool-body">
-      <form id="set-form">
-        <div class="row opts">
-          <label class="checkbox"><input type="checkbox" id="set-live"> Live monitoring <span class="hint">(sweeps the network in the background)</span></label>
-          <label class="checkbox"><input type="checkbox" id="set-alerts"> Desktop alerts <span class="hint" id="set-notify-hint"></span></label>
-        </div>
-        <div class="row">
-          <label>Network to watch
-            <input type="text" id="set-target" placeholder="auto">
-          </label>
-          <label>Check every
-            <select id="set-interval">
-              <option value="60">1 minute</option>
-              <option value="120">2 minutes</option>
-              <option value="300">5 minutes</option>
-              <option value="600">10 minutes</option>
-              <option value="900">15 minutes</option>
-              <option value="1800">30 minutes</option>
-            </select>
-          </label>
-        </div>
-        <div class="row opts">
-          <label class="checkbox"><input type="checkbox" id="set-ports"> Keep open-port data fresh <span class="hint">(scans one device per sweep)</span></label>
-        </div>
-        <div class="row">
-          <label>Re-check each device's ports every
-            <select id="set-port-hours">
-              <option value="6">6 hours</option>
-              <option value="12">12 hours</option>
-              <option value="24">day</option>
-              <option value="72">3 days</option>
-              <option value="168">week</option>
-            </select>
-          </label>
-          <label>Forget offline randomized-MAC devices after
-            <select id="set-forget">
-              <option value="0">never</option>
-              <option value="1">1 day</option>
-              <option value="3">3 days</option>
-              <option value="7">7 days</option>
-              <option value="30">30 days</option>
-            </select>
-          </label>
-        </div>
-        <div class="actions wrap-actions">
-          <button type="button" id="set-reset" class="ghost danger">Reset device baseline</button>
-          <button type="submit" id="set-save">Save settings</button>
-        </div>
-        <p class="muted status-msg" id="set-msg"></p>
-      </form>
-    </div>
-  </details>
-
-  <!-- Device detail modal -->
-  <div id="dev-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="md-name">
-    <div class="modal-box">
-      <button type="button" class="modal-close" id="modal-close" aria-label="Close">×</button>
-      <div class="modal-head">
-        <span class="modal-icon" id="md-icon">❓</span>
-        <div class="modal-head-body">
-          <input type="text" id="md-name" class="md-name" placeholder="Device name" aria-label="Device name">
-          <div class="muted md-sub" id="md-sub"></div>
-        </div>
-      </div>
-      <div class="md-facts" id="md-facts"></div>
-      <div class="md-services" id="md-services"></div>
+      <p class="md-status" id="md-status"></p>
       <div class="md-timeline" id="md-timeline"></div>
-      <div class="md-fields">
-        <label class="md-field">Type <select id="md-type"></select></label>
-        <label class="md-field">Notes <textarea id="md-notes" rows="2" placeholder="e.g. kids' tablet"></textarea></label>
+      <dl class="md-facts" id="md-facts"></dl>
+      <p class="md-services" id="md-services"></p>
+      <p class="md-sub hidden" id="md-sub"></p>
+
+      <div class="actions md-actions">
+        <button type="button" id="md-scan" class="primary"><kbd>c</kbd> check ports</button>
+        <button type="button" id="md-ping"><kbd>p</kbd> ping</button>
+        <button type="button" id="md-wake"><kbd>w</kbd> wake</button>
       </div>
-      <div class="md-actions">
-        <button type="button" id="md-save">Save</button>
-        <button type="button" id="md-scan" class="ghost">Scan ports</button>
-        <button type="button" id="md-ping" class="ghost">Ping</button>
-        <button type="button" id="md-wake" class="ghost">Wake</button>
-        <button type="button" id="md-forget" class="ghost danger">Forget</button>
+      <label class="check md-scripts-row"><input type="checkbox" id="md-scripts"> also check TLS, SMB and SSH settings (slower)</label>
+      <label class="check md-scripts-row"><input type="checkbox" id="md-prioritize"> rank CVEs by real-world exploitation (KEV/EPSS; queries cisa.gov + first.org)</label>
+      <div class="md-out" role="status">
+        <span id="md-scan-out"></span>
+        <span id="md-ping-out"></span>
       </div>
-      <label class="checkbox md-scripts-row"><input type="checkbox" id="md-scripts"> include safe scripts in port scan (slower)</label>
-      <div class="md-status">
-        <span class="muted" id="md-scan-out"></span>
-        <span class="muted" id="md-ping-out"></span>
-      </div>
+
       <div class="md-ports" id="md-ports"></div>
       <div class="md-events" id="md-events"></div>
+
+      <div class="md-edit">
+        <h3># label</h3>
+        <label>kind <select id="md-type"></select></label>
+        <label>notes <textarea id="md-notes" rows="2" placeholder="whose it is, where it lives…"></textarea></label>
+        <div class="actions">
+          <button type="button" id="md-save" class="primary">save</button>
+          <button type="button" id="md-forget" class="danger">forget device</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Keyboard help -->
+  <div id="help" class="help-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="help pane">
+      <h2 class="pane-title" id="help-title">keys</h2>
+      <dl>
+        <dt><kbd>/</kbd></dt><dd>filter hosts</dd>
+        <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move down / up the host list</dd>
+        <dt><kbd>enter</kbd></dt><dd>inspect the selected host</dd>
+        <dt><kbd>s</kbd></dt><dd>scan the network now</dd>
+        <dt><kbd>t</kbd></dt><dd>test internet speed</dd>
+        <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>show all / up / away / new / risky</dd>
+        <dt><kbd>c</kbd> <kbd>p</kbd> <kbd>w</kbd></dt><dd>in the inspector: check ports, ping, wake</dd>
+        <dt><kbd>esc</kbd></dt><dd>close</dd>
+        <dt><kbd>?</kbd></dt><dd>this help</dd>
+      </dl>
     </div>
   </div>
 
 </main>
 
-<footer class="wrap muted">NetAudit · defensive network assessment · results are advisory.</footer>
+<footer class="statusline" aria-label="Keyboard shortcuts">
+  <span class="mode">NORMAL</span>
+  <span class="keys"><kbd>/</kbd> filter <kbd>j</kbd><kbd>k</kbd> move <kbd>⏎</kbd> inspect <kbd>s</kbd> scan <kbd>?</kbd> help</span>
+  <span class="right dim" id="status-right"></span>
+</footer>
 
 <script>window.NETAUDIT = { vulnersOk: {{ 'true' if vulners_ok else 'false' }} };</script>
 <script src="{{ url_for('static', filename='app.js') }}?v={{ js_ver }}"></script>

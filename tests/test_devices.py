@@ -165,6 +165,16 @@ class TestDevices(unittest.TestCase):
         self.assertEqual(rec["severity"], "critical")
         self.assertEqual(rec["ports"][0]["cves"][0]["id"], "CVE-1")   # kept
 
+    def test_presence_is_clipped_to_24h(self):
+        now = time.time()
+        d = devices.enrich({"ip": "192.168.4.5", "mac": "aa:00:00:00:00:01", "sessions": [
+            [now - 3 * 86400, now - 2 * 86400], [now - 90000, now - 3600], [now - 60, None]]},
+            now=now)
+        self.assertEqual(len(d["presence"]), 2)
+        self.assertEqual(d["presence"][0][0], now - 86400)
+        self.assertIsNone(d["presence"][1][1])
+        self.assertNotIn("sessions", d)
+
     def test_uptime(self):
         now = 100_000.0
         self.assertEqual(devices.uptime([[now - 86400, None]], now=now), 1.0)

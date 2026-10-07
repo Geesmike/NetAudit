@@ -226,7 +226,8 @@ def prune_orphan_ports() -> int:
 
 def scan_device_ports(ip: str, mac: str | None, profile: str = "standard",
                       use_cve: bool = True, safe_scripts: bool = False,
-                      gateway: str | None = None) -> tuple[dict | None, str | None]:
+                      gateway: str | None = None,
+                      prioritize: bool = False) -> tuple[dict | None, str | None]:
     """
     -Pn port/service scan of one known device, recorded in the per-device
     store under the same key the device card uses. Returns (host, error).
@@ -236,7 +237,7 @@ def scan_device_ports(ip: str, mac: str | None, profile: str = "standard",
                                    safe_scripts=safe_scripts)
     if res.get("error"):
         return None, res["error"]
-    analysis.analyse(res, enrich_cve=use_cve)
+    analysis.analyse(res, enrich_cve=use_cve, prioritize=prioritize)
     hosts = res["hosts"]
     # `--open` drops a host that has zero open ports, so synthesize an empty
     # entry — a scanned device must be recorded (with a timestamp) even when
@@ -374,6 +375,9 @@ def enrich(entry: dict, gateway: str | None = None,
                        and entry["first_seen"] > new_after
                        and now - entry["first_seen"] < NEW_DEVICE_SECS),
         "uptime_24h": uptime(entry.get("sessions"), now=now),
+        # Last 24 h of presence for the board's ribbons (open session = still here).
+        "presence": [[max(a, now - 86400), b] for a, b in entry.get("sessions") or []
+                     if b is None or b > now - 86400],
     })
     return out
 

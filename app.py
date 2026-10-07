@@ -10,6 +10,7 @@ Run:  python3 app.py   then open http://127.0.0.1:5000
 
 from __future__ import annotations
 
+import getpass
 import ipaddress
 import os
 import re
@@ -116,7 +117,7 @@ def _prune_scans() -> None:
 
 
 def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
-              safe_scripts: bool = False):
+              safe_scripts: bool = False, prioritize: bool = False):
     rec = _SCANS[scan_id]
     try:
         rec["status"] = "discovering"
@@ -128,7 +129,7 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
             rec["finished"] = time.time()
             return
         rec["status"] = "analysing"
-        analysis.analyse(result, enrich_cve=use_cve)
+        analysis.analyse(result, enrich_cve=use_cve, prioritize=prioritize)
         # The scan's discovery pass is a fresh presence sighting too.
         engine.ingest([{f: h.get(f) for f in ("ip", "mac", "vendor", "hostname")}
                        for h in result["hosts"]], target, authoritative=False)
@@ -175,6 +176,7 @@ def index():
     return render_template(
         "index.html",
         suggest=_suggest_subnet(),
+        user=getpass.getuser(),
         profiles=scanner.PROFILES,
         nmap_ok=scanner.nmap_available(),
         vulners_ok=scanner.vulners_available(),
@@ -193,6 +195,7 @@ def api_scan():
     profile = data.get("profile", "standard")
     use_cve = bool(data.get("cve", True))
     safe_scripts = bool(data.get("scripts", False))
+    prioritize = bool(data.get("prioritize", False))
 
     try:
         target = scanner.validate_target(target)
@@ -209,10 +212,11 @@ def api_scan():
             "result": None,
             "error": None,
             "meta": {"target": target, "profile": profile, "cve": use_cve,
-                     "scripts": safe_scripts},
+                     "scripts": safe_scripts, "prioritize": prioritize},
         }
     t = threading.Thread(target=_run_scan,
-                         args=(scan_id, target, profile, use_cve, safe_scripts),
+                         args=(scan_id, target, profile, use_cve, safe_scripts,
+                               prioritize),
                          daemon=True)
     t.start()
     return jsonify({"scan_id": scan_id})
@@ -402,11 +406,12 @@ _DEVSCAN = {"running": False, "key": None, "phase": None,
 
 
 def _run_devscan(key: str, ip: str, mac: str, profile: str, use_cve: bool,
-                 safe_scripts: bool = False):
+                 safe_scripts: bool = False, prioritize: bool = False):
     try:
         _DEVSCAN["phase"] = "scanning"
         host, err = devices_mod.scan_device_ports(ip, mac, profile, use_cve,
-                                                  safe_scripts, _gateway())
+                                                  safe_scripts, _gateway(),
+                                                  prioritize=prioritize)
         if err:
             _DEVSCAN["error"] = err
         else:
@@ -433,11 +438,12 @@ def api_device_scan_start(key: str):
     profile = data.get("profile", "standard")
     use_cve = bool(data.get("cve", True))
     safe_scripts = bool(data.get("scripts", False))
+    prioritize = bool(data.get("prioritize", False))
     _DEVSCAN.update({"running": True, "key": key, "phase": "starting",
                      "result": None, "error": None})
     threading.Thread(target=_run_devscan,
                      args=(key, dev["ip"], dev.get("mac"), profile, use_cve,
-                           safe_scripts),
+                           safe_scripts, prioritize),
                      daemon=True).start()
     return jsonify({"ok": True, "ip": dev["ip"]})
 

@@ -146,6 +146,24 @@ written by BOTH the full network scan and on-demand single-device scans
 (`/api/device/<key>/scan`). Device cards/detail read ports from it (falling back
 to the latest full scan), so scanning one device never wipes the others' ports.
 
+## Claude skills (`.claude/skills/`)
+
+Defensive vuln-prioritization skills vendored from the private `Geesmike/skyhj`
+collection (Apache-2.0, author mahipal; LICENSE kept in each). They extend
+NetAudit's CVE reporting with prioritization methodology:
+
+- `prioritizing-vulnerabilities-with-cvss-scoring` — CVSS v3.1/v4.0 vectors + scoring
+- `performing-cve-prioritization-with-kev-catalog` — cross-reference CISA KEV
+- `implementing-epss-score-for-vulnerability-prioritization` — FIRST EPSS probabilities
+
+These are tooling for working ON NetAudit, NOT part of the app runtime — nothing
+in `app.py`/backend imports them. Their helper scripts use `requests` (not
+stdlib) and reach out to CISA (`cisa.gov`) and FIRST (`first.org`); that's the
+skill scripts only, and does NOT change NetAudit's own local-only guarantee.
+skyhj is a mixed red-team collection; only these defensive, in-scope skills were
+pulled in. Do NOT vendor its offensive/evasion skills — they violate the
+defensive-only charter above.
+
 ## External network calls (everything else is local)
 
 1. CIRCL `cve.circl.lu` — CVE lookup by CPE (cached; degrades offline). Note:
@@ -157,6 +175,12 @@ to the latest full scan), so scanning one device never wipes the others' ports.
 5. `speed.cloudflare.com` — download/upload/latency for the speed test (on
    demand; Cloudflare caps a single `__down` request so it loops ~25 MB
    chunks within an ~8 s time box).
+6. `cisa.gov` (KEV catalog) + `api.first.org` (EPSS) — exploitation-based CVE
+   prioritization in `analysis.py`. **Opt-in only** via `prioritize=True` on
+   `/api/scan` and `/api/device/<key>/scan` ("rank by real-world exploitation"
+   checkbox), OFF by default; cached ~1 day (`kev_cache.json`/`epss_cache.json`),
+   degrades to stale/empty offline. Background sweeps never set it, so the
+   always-on engine stays fully local.
 
 LAN-only (never leaves the local segment): mDNS (5353) and SSDP (1900)
 queries plus UPnP description fetches from `lanid.py`, each sweep — the
@@ -176,6 +200,14 @@ Don't add external calls without flagging it — users expect this to stay local
   `ssl-enum-ciphers` is tagged "intrusive" (opens many connections) and
   `http-server-header` is "version"; both are harmless. Output is captured per
   port (`port["scripts"]`); `analysis` flags only weak-TLS and SMB-signing.
+- **UI design system ("terminal console")**: true-black background, ANSI
+  palette used as a status language (green = up, amber = attention, red =
+  critical, magenta = new, cyan = clickable/typeable, dim = away). Fonts are
+  self-hosted in `static/fonts/` (OFL, no external requests): JetBrains Mono
+  for everything, Departure Mono (pixel) only for big names. Hosts render as
+  an htop-style table with text presence bars (`█` online, `·` away, `░`
+  untracked; needs `presence` from `enrich`). Keyboard: `/ j k ⏎ s t 1-5 ?`,
+  and `c p w` inside the inspector. Messages use `[OK]/[ERR]/[HIGH]` tags.
 - **Static assets are cache-busted** with `?v=<mtime>` (see `_asset_ver` in
   app.py). After editing `app.js`/`style.css` a normal reload suffices; no
   hard-reload needed.
