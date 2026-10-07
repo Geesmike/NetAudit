@@ -1,30 +1,32 @@
 "use strict";
 
-/* NetAudit dashboard.
+/* netaudit dashboard (terminal console).
  *
- * Everything on the page comes from one cheap poll (/api/live) that only
- * ships devices/overview/events when the server's store revision changes,
- * plus a 1 s ticker that keeps every "seen 12 s ago" label honest. Nothing
- * shown here is ever older than the last sweep, and every age is visible.
+ * Everything comes from one cheap poll (/api/live) that only ships
+ * devices/overview/events when the server's store revision changes, plus a
+ * 1 s ticker that keeps every "12s ago" label honest. Nothing shown is ever
+ * older than the last sweep, and every age is visible.
  */
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 const POLL_MS = 3000;
-const SEV = ["critical", "high", "medium", "low", "info"];
+const DAY = 86400;
 const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 
 const state = {
   rev: -1,
   status: null,
   devices: [],
+  visible: [],
   overview: null,
   events: [],
   filter: "all",
   sort: "status",
   q: "",
   gateway: null,
+  sel: -1,          // keyboard-selected row index in `visible`
 };
 
 /* ---------------------- helpers ---------------------- */
@@ -40,10 +42,10 @@ function ago(ts) {
   if (!ts) return "never";
   const s = Math.max(0, now() - ts);
   if (s < 10) return "just now";
-  if (s < 60) return `${Math.floor(s)} s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return `${Math.floor(s / 86400)} d ago`;
+  if (s < 60) return `${Math.floor(s)}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < DAY) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / DAY)}d ago`;
 }
 
 // A relative-time span the ticker keeps current.
@@ -51,7 +53,13 @@ function agoSpan(ts, prefix = "") {
   return `<span class="ago" data-ts="${ts || ""}" data-prefix="${escapeHtml(prefix)}">${escapeHtml(prefix + ago(ts))}</span>`;
 }
 
-function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "—"; }
+function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : "unknown"; }
+
+function clock(ts) {
+  const d = new Date(ts * 1000);
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  return now() - ts < DAY ? hm : d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
 
 function post(url, body) {
   return fetch(url, {
@@ -61,7 +69,9 @@ function post(url, body) {
   }).then((r) => r.json());
 }
 
-function pct(x) { return x === null || x === undefined ? "—" : `${Math.round(x * 100)}%`; }
+function pct(x) { return x === null || x === undefined ? "not enough data yet" : `${Math.round(x * 100)}%`; }
+function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+function hasIssues(d) { return ["critical", "high", "medium"].includes(d.severity); }
 
 /* ---------------------- live poll ---------------------- */
 
@@ -79,8 +89,8 @@ function poll() {
         state.devices = d.devices || [];
         state.overview = d.overview;
         state.events = d.events || [];
-        renderDevices();
-        renderTiles();
+        renderSummary();
+        renderBoard();
         renderSecurity();
         renderActivity();
         if (modalKey) refreshModal();
@@ -93,42 +103,43 @@ function poll() {
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 
+function mmss(sec) { return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`; }
+
 function renderLive() {
   const s = state.status;
   if (!s) return;
   const dot = $("#live-dot");
-  let text;
   dot.className = "live-dot";
+  let text;
   if (s.sweeping) {
     dot.classList.add("busy");
-    text = `Scanning: ${s.phase}…`;
+    text = `sweeping: ${s.phase}…`;
   } else if (s.running) {
     dot.classList.add("on");
     const next = s.next_check ? Math.max(0, Math.round(s.next_check - now())) : null;
-    text = `Live · updated ${ago(s.last_check)}` +
-      (next !== null ? ` · next in ${Math.floor(next / 60)}:${String(next % 60).padStart(2, "0")}` : "");
+    text = `live, last sweep ${ago(s.last_check)}` + (next !== null ? `, next in ${mmss(next)}` : "");
   } else {
-    text = "Live monitoring off" + (s.last_check ? ` · last scan ${ago(s.last_check)}` : "");
+    text = "background watching is off" + (s.last_check ? `, last sweep ${ago(s.last_check)}` : "");
   }
-  if (s.last_error) text += ` · ⚠ ${s.last_error}`;
+  if (s.last_error) text += ` [ERR] ${s.last_error}`;
   $("#live-text").textContent = text;
   $("#sweep-now").disabled = !!s.sweeping;
-  $("#sweep-now").textContent = s.sweeping ? "Scanning…" : "Scan now";
-  $("#set-notify-hint").textContent = s.notify_available ? "" : "(notify-send not installed)";
-  const st = $("#set-state");
-  st.textContent = s.running ? "live" : "off";
-  st.className = "pill " + (s.running ? "sev-low" : "count");
+  $("#set-notify-hint").textContent = s.notify_available ? "" : "(notify-send isn't installed)";
+  $("#set-state").textContent = s.running ? `# sweeping every ${Math.round(s.interval / 60)} min` : "# background watching is off";
+  $("#status-right").textContent = `${s.target || ""}  sweeps ${s.checks}`;
 }
 
-$("#sweep-now").addEventListener("click", () => {
+function sweepNow() {
+  if ($("#sweep-now").disabled) return;
   $("#sweep-now").disabled = true;
   post("/api/sweep").then((d) => {
     if (d.error) alert(d.error);
     poll();
   });
-});
+}
+$("#sweep-now").addEventListener("click", sweepNow);
 
-// 1 s ticker: relative times + the "next in" countdown never go stale.
+// 1 s ticker: relative times and the countdown never go stale.
 setInterval(() => {
   $$(".ago").forEach((el) => {
     const ts = parseFloat(el.dataset.ts);
@@ -136,51 +147,49 @@ setInterval(() => {
   });
   renderLive();
 }, 1000);
+// Presence bars end at "now", so redraw them as time passes.
+setInterval(() => { if (state.devices.length) renderBoard(); }, 60 * 1000);
 
-/* ---------------------- tiles ---------------------- */
+/* ---------------------- hero summary ---------------------- */
 
-function renderTiles() {
+function renderSummary() {
   const o = state.overview;
   if (!o) return;
-  $("#t-online").textContent = `${o.online} / ${o.total}`;
-  $("#t-online-s").textContent = o.new_24h ? `${o.new_24h} new today` : "no new devices today";
-  const g = $("#t-grade");
-  g.textContent = o.grade;
-  g.className = "tile-n grade-" + o.grade;
-  const bs = o.by_severity;
-  $("#t-grade-s").textContent = (bs.critical || bs.high || bs.medium)
-    ? `${bs.critical} critical · ${bs.high} high · ${bs.medium} medium`
-    : (o.ports_fresh ? "no issues found" : "checking devices…");
-  $("#t-ports").textContent = o.open_ports;
-  $("#t-ports-s").textContent = `${o.cves} CVE${o.cves === 1 ? "" : "s"} · ` +
-    (o.ports_pending ? `${o.ports_pending} device${o.ports_pending === 1 ? "" : "s"} pending` : "all fresh");
+  const el = $("#summary-line");
+  if (!o.total) {
+    el.textContent = state.status && state.status.sweeping
+      ? "Scanning for devices on your network…"
+      : "No devices found yet. Press s to scan.";
+    return;
+  }
+  const bits = [`<span class="g">${o.online} up</span>` + (o.total > o.online ? `, ${o.total - o.online} away.` : ".")];
+  if (o.new_24h) bits.push(`<span class="m">${plural(o.new_24h, "new device", "new devices")}</span> joined today.`);
+  const serious = o.by_severity.critical + o.by_severity.high + o.by_severity.medium;
+  if (serious) {
+    bits.push(`<span class="${o.by_severity.critical ? "r" : "a"}">${plural(serious, "thing needs", "things need")} your attention.</span>`);
+  } else if (o.ports_pending) {
+    bits.push(`No problems so far; ${plural(o.ports_pending, "device is", "devices are")} still being checked.`);
+  } else {
+    bits.push(`<span class="g">No problems found.</span>`);
+  }
+  el.innerHTML = bits.join(" ");
 }
 
-$$(".tile").forEach((t) => t.addEventListener("click", () => {
-  const go = t.dataset.go;
-  if (go === "online" || go === "issues") {
-    setFilter(go);
-    $("#devices").scrollIntoView({ behavior: "smooth" });
-  } else if (go === "security") {
-    $("#security").scrollIntoView({ behavior: "smooth" });
-  } else if (go === "speed") {
-    $("#speedtest").scrollIntoView({ behavior: "smooth" });
-  }
-}));
-
-/* ---------------------- devices ---------------------- */
+/* ---------------------- hosts table ---------------------- */
 
 function setFilter(f) {
   state.filter = f;
-  $$("#dev-filters .chip").forEach((c) => c.classList.toggle("on", c.dataset.f === f));
-  renderDevices();
+  state.sel = -1;
+  $$("#dev-filters button").forEach((c) => {
+    c.classList.toggle("on", c.dataset.f === f);
+    c.setAttribute("aria-pressed", c.dataset.f === f ? "true" : "false");
+  });
+  renderBoard();
 }
 
-$$("#dev-filters .chip").forEach((c) => c.addEventListener("click", () => setFilter(c.dataset.f)));
-$("#dev-sort").addEventListener("change", (e) => { state.sort = e.target.value; renderDevices(); });
-$("#dev-q").addEventListener("input", (e) => { state.q = e.target.value.trim().toLowerCase(); renderDevices(); });
-
-function hasIssues(d) { return ["critical", "high", "medium"].includes(d.severity); }
+$$("#dev-filters button").forEach((c) => c.addEventListener("click", () => setFilter(c.dataset.f)));
+$("#dev-sort").addEventListener("change", (e) => { state.sort = e.target.value; renderBoard(); });
+$("#dev-q").addEventListener("input", (e) => { state.q = e.target.value.trim().toLowerCase(); state.sel = -1; renderBoard(); });
 
 function matches(d) {
   const f = state.filter;
@@ -206,109 +215,169 @@ const SORTS = {
   type: (a, b) => String(a.type_label).localeCompare(String(b.type_label)) || ipNum(a.ip) - ipNum(b.ip),
 };
 
-function renderDevices() {
+// How many characters fit in the presence column (one char = one time slot).
+let charW = 0;
+function slotCount() {
+  if (!charW) {
+    const probe = document.createElement("span");
+    probe.className = "ph";
+    probe.style.position = "absolute";
+    probe.style.visibility = "hidden";
+    probe.textContent = "0".repeat(50);
+    document.body.appendChild(probe);
+    charW = probe.getBoundingClientRect().width / 50 || 8;
+    probe.remove();
+  }
+  const col = $("#axis");
+  const w = col && col.offsetParent ? col.getBoundingClientRect().width : 0;
+  const width = w || ($("#dev-grid").getBoundingClientRect().width - 40);
+  return Math.max(12, Math.min(96, Math.floor(width / charW)));
+}
+
+/* Presence as text: one char per slot across the last 24 h.
+ *   █ online during the slot   · away   ░ before tracking started */
+function presenceText(presence, firstSeen, slots) {
+  const end = now(), start = end - DAY, step = DAY / slots;
+  const tracked = Math.max(start, Math.min(firstSeen || end, (presence[0] || [end])[0]));
+  let out = "", run = "", cls = "";
+  const flush = () => { if (run) out += `<span class="${cls}">${run}</span>`; run = ""; };
+  for (let i = 0; i < slots; i++) {
+    const a = start + i * step, b = a + step;
+    let c;
+    if (b <= tracked) c = "un";
+    else c = presence.some(([s, e]) => s < b && (e === null ? end : e) > a) ? "on" : "off";
+    if (c !== cls) { flush(); cls = c; }
+    run += c === "on" ? "█" : c === "off" ? "·" : "░";
+  }
+  flush();
+  return out;
+}
+
+function renderAxis() {
+  $("#axis").innerHTML = `<span>-24h</span><span>-18h</span><span>-12h</span><span>-6h</span><span class="now">now</span>`;
+}
+
+function riskCell(d) {
+  if (hasIssues(d)) {
+    const label = { critical: "CRIT", high: "HIGH", medium: "MED" }[d.severity];
+    return `<span class="risk ${d.severity}">${label}</span>`;
+  }
+  if (d.ports_state === "never") return `<span class="risk" title="not checked yet">--</span>`;
+  return `<span class="risk ok">ok</span>`;
+}
+
+function portsCell(d) {
+  if (d.ports_state === "never") return `<span class="ports never" title="ports not checked yet; queued for a background check">?</span>`;
+  const n = (d.open_ports || []).length;
+  const cls = d.ports_state === "stale" ? "stale" : "";
+  return `<span class="ports ${cls}" title="checked ${escapeHtml(fmtTime(d.ports_ts))}">${n}<span class="dim"> ${ago(d.ports_ts).replace(" ago", "")}</span></span>`;
+}
+
+function rowHtml(d, i, slots) {
+  const kind = d.model || (d.vendor && d.name !== d.vendor ? d.vendor : d.type_label);
+  const st = d.online
+    ? `<span class="st up">● up</span>`
+    : `<span class="st away" title="last seen ${escapeHtml(fmtTime(d.last_seen))}">○ ${ago(d.last_seen).replace(" ago", "")}</span>`;
+  const label = `${d.name}, ${d.online ? "up" : "away"}${hasIssues(d) ? ", needs attention" : ""}`;
+  return `<div class="hrow ${d.online ? "" : "off"} ${i === state.sel ? "sel" : ""}" data-key="${escapeHtml(d.key)}" data-i="${i}"
+      role="button" tabindex="0" aria-label="${escapeHtml(label)}">
+    ${st}
+    <span class="nm"><span class="n">${escapeHtml(d.name || d.ip)}</span>${d.is_new ? '<span class="new">[new]</span>' : ""}<span class="k">${escapeHtml(kind || "")}</span></span>
+    <span class="ip">${escapeHtml(d.ip)}</span>
+    <span class="ph" title="last 24 h: █ online, · away, ░ before tracking">${presenceText(d.presence || [], d.first_seen, slots)}</span>
+    ${portsCell(d)}
+    ${riskCell(d)}
+  </div>`;
+}
+
+function renderBoard() {
   const all = state.devices;
-  const online = all.filter((d) => d.online).length;
-  $("#dev-count").textContent = all.length ? `${online} online · ${all.length} known` : "";
   const list = all.filter(matches).sort(SORTS[state.sort] || SORTS.status);
-  const grid = $("#dev-grid");
-  grid.innerHTML = list.map(devCard).join("");
+  state.visible = list;
+  if (state.sel >= list.length) state.sel = list.length - 1;
+  renderAxis();
+  const slots = slotCount();
+  $("#dev-grid").innerHTML = list.map((d, i) => rowHtml(d, i, slots)).join("");
   const empty = $("#dev-empty");
   if (!all.length) {
     empty.textContent = state.status && state.status.sweeping
-      ? "Finding devices on your network…"
-      : "No devices yet. Press Scan now to find what's on your network.";
+      ? "scanning for devices…"
+      : "no devices yet. Press s to scan.";
   } else if (!list.length) {
-    empty.textContent = "No devices match this filter.";
+    empty.textContent = state.q ? `no host matches "${state.q}".` : "no hosts in this view right now.";
   }
   empty.classList.toggle("hidden", list.length > 0);
 }
 
-function portsBadge(d) {
-  const n = (d.open_ports || []).length;
-  if (d.ports_state === "never") return `<span class="pill count dim" title="Ports not checked yet; the background scanner will get to it">ports pending</span>`;
-  const label = n ? `${n} port${n === 1 ? "" : "s"}` : "no open ports";
-  const title = `Checked ${ago(d.ports_ts)}`;
-  return `<span class="pill count ${d.ports_state === "stale" ? "stale" : ""}" title="${escapeHtml(title)}">${label}${d.ports_state === "stale" ? " · old" : ""}</span>`;
-}
-
-function devCard(d) {
-  const sub = [d.ip, d.model || (d.vendor && d.name !== d.vendor ? d.vendor : null)].filter(Boolean).join(" · ");
-  const sev = hasIssues(d) ? `<span class="pill sev-${d.severity}">${d.severity}</span>` : "";
-  const seen = d.online ? `<span class="muted small">online</span>` : `<span class="muted small">${agoSpan(d.last_seen, "seen ")}</span>`;
-  return `<div class="dev-card ${d.online ? "" : "off"} ${hasIssues(d) ? "risk-" + d.severity : ""}"
-      data-key="${escapeHtml(d.key)}" role="button" tabindex="0" aria-label="${escapeHtml(d.name)}">
-    <span class="dev-ico">${d.icon || "❓"}</span>
-    <div class="dev-body">
-      <div class="dev-name"><span class="nm">${escapeHtml(d.name || d.ip)}</span>${d.is_new ? '<span class="new-badge">NEW</span>' : ""}</div>
-      <div class="dev-sub">${escapeHtml(sub)}</div>
-      <div class="dev-badges">
-        <span class="dot ${d.online ? "on" : "off"}"></span>${seen}
-        ${portsBadge(d)}${sev}
-      </div>
-    </div>
-  </div>`;
-}
+window.addEventListener("resize", () => { if (state.devices.length) renderBoard(); });
 
 $("#dev-grid").addEventListener("click", (e) => {
-  const card = e.target.closest(".dev-card");
-  if (card) openDevice(card.dataset.key);
+  const row = e.target.closest(".hrow");
+  if (row) { state.sel = +row.dataset.i; openDevice(row.dataset.key); }
 });
 $("#dev-grid").addEventListener("keydown", (e) => {
-  const card = e.target.closest(".dev-card");
-  if (card && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDevice(card.dataset.key); }
+  const row = e.target.closest(".hrow");
+  if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDevice(row.dataset.key); }
 });
 
-function devName(key, fallback, ip) {
-  // Older events carry no key; fall back to whoever has that IP now.
-  const d = state.devices.find((x) => (key ? x.key === key : x.ip === ip));
-  return d ? d.name : fallback;
+function moveSel(delta) {
+  const n = state.visible.length;
+  if (!n) return;
+  state.sel = state.sel < 0 ? 0 : Math.max(0, Math.min(n - 1, state.sel + delta));
+  $$("#dev-grid .hrow").forEach((r) => r.classList.toggle("sel", +r.dataset.i === state.sel));
+  const row = $(`#dev-grid .hrow[data-i="${state.sel}"]`);
+  if (row) { row.focus({ preventScroll: true }); row.scrollIntoView({ block: "nearest" }); }
 }
 
-/* ---------------------- security ---------------------- */
+function deviceByEvent(e) {
+  // Older events carry no key; fall back to whoever has that IP now.
+  return state.devices.find((x) => (e.key ? x.key === e.key : x.ip === e.ip));
+}
+
+/* ---------------------- alerts ---------------------- */
 
 function renderSecurity() {
   const o = state.overview;
   if (!o) return;
+  const g = $("#sec-grade");
+  g.textContent = o.grade;
+  g.className = "grade grade-" + o.grade;
+  g.title = `security grade ${o.grade}`;
+  const pending = o.ports_pending ? `, ${o.ports_pending} still being checked` : "";
+  $("#sec-sub").textContent = `score ${o.score}/100${pending}`;
   const list = $("#sec-list");
-  $("#sec-sub").innerHTML = `Grade <strong class="grade-${o.grade}">${o.grade}</strong> · score ${o.score}/100`;
   if (!o.findings.length) {
-    list.innerHTML = `<p class="muted empty-msg">${o.ports_pending
-      ? `✓ No issues on the ${o.ports_fresh} device${o.ports_fresh === 1 ? "" : "s"} checked so far. ${o.ports_pending} more queued for a background port check.`
-      : "✓ No risky services found on any device."}</p>`;
+    list.innerHTML = `<p class="empty-msg"><span style="color:var(--green)">[OK]</span> no risky services on the ${plural(o.ports_fresh, "device", "devices")} checked so far.</p>`;
     return;
   }
+  const TAG = { critical: "[CRIT]", high: "[HIGH]", medium: "[MED]" };
   list.innerHTML = o.findings.map((f) => `
-    <div class="feed-row clickable" data-key="${escapeHtml(f.key)}">
-      <span class="pill sev-${f.severity}">${f.severity}</span>
-      <div class="feed-body">
-        <div><strong>${escapeHtml(f.title)}</strong></div>
-        <div class="muted small">${escapeHtml(f.name)} · ${escapeHtml(f.ip)}:${f.port}${f.service ? "/" + escapeHtml(f.service) : ""}${f.online ? "" : " · offline"}</div>
-        ${f.advice ? `<div class="muted small">${escapeHtml(f.advice)}</div>` : ""}
-      </div>
-    </div>`).join("") +
-    (o.ports_pending ? `<p class="muted small">${o.ports_pending} device(s) still queued for a port check.</p>` : "");
+    <div class="alert" data-key="${escapeHtml(f.key)}" role="button" tabindex="0">
+      <div><span class="tag ${f.severity}">${TAG[f.severity]}</span> <span class="t">${escapeHtml(f.title)}</span></div>
+      <div class="w">on <b>${escapeHtml(f.name)}</b> ${escapeHtml(f.ip)}:${escapeHtml(f.port)}${f.online ? "" : " (away right now)"}</div>
+      ${f.advice ? `<div class="adv">${escapeHtml(f.advice)}</div>` : ""}
+    </div>`).join("");
 }
 
-$("#sec-list").addEventListener("click", (e) => {
-  const row = e.target.closest("[data-key]");
-  if (row) openDevice(row.dataset.key);
-});
+/* ---------------------- log ---------------------- */
 
-/* ---------------------- activity ---------------------- */
-
-const EV = {
-  new_device: ["NEW", "sev-high", "new device joined"],
-  new_port: ["PORT", "sev-high", ""],
-  mac_change: ["MAC", "sev-high", ""],
-  ip_change: ["IP", "sev-info", ""],
-  device_offline: ["OFFLINE", "count", "went offline"],
-  device_online: ["ONLINE", "sev-low", "back online"],
-};
 const EV_GROUPS = {
   presence: ["device_offline", "device_online"],
   identity: ["ip_change", "mac_change"],
 };
+
+function eventParts(e, name) {
+  const n = `<b>${escapeHtml(name)}</b>`;
+  switch (e.type) {
+    case "new_device": return ["+", "new", `${n} joined the network`];
+    case "device_online": return ["↑", "up", `${n} came back`];
+    case "device_offline": return ["↓", "down", `${n} left`];
+    case "new_port": return ["!", "port", `${n} ${escapeHtml(e.detail || "opened a port")}`];
+    case "ip_change": return ["~", "ident", `${n} moved <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "mac_change": return ["~", "ident", `${n} changed hardware address <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    default: return ["*", "", `${n} ${escapeHtml(e.detail || "changed")}`];
+  }
+}
 
 $("#act-filter").addEventListener("change", renderActivity);
 
@@ -317,71 +386,85 @@ function renderActivity() {
   const evs = state.events.filter((e) => f === "all" || e.type === f || (EV_GROUPS[f] || []).includes(e.type));
   const list = $("#act-list");
   if (!evs.length) {
-    list.innerHTML = `<p class="muted empty-msg">${state.events.length
-      ? "Nothing of this kind yet."
-      : "No changes yet. New devices, devices going offline and new open ports will show up here."}</p>`;
+    list.innerHTML = `<p class="empty-msg">${state.events.length
+      ? "nothing like that yet."
+      : "quiet so far. Joins, departures and newly opened ports appear here."}</p>`;
     return;
   }
-  list.innerHTML = evs.slice(0, 40).map((e) => {
-    const [lbl, cls, dflt] = EV[e.type] || ["CHANGE", "count", ""];
-    const name = devName(e.key, e.label || e.ip, e.ip);
-    return `<div class="feed-row ${e.key ? "clickable" : ""}" ${e.key ? `data-key="${escapeHtml(e.key)}"` : ""}>
-      <span class="pill ${cls}">${lbl}</span>
-      <div class="feed-body">
-        <div>${escapeHtml(name || "?")}</div>
-        <div class="muted small">${escapeHtml(e.detail || dflt)}${e.ip && name !== e.ip ? " · " + escapeHtml(e.ip) : ""}</div>
-      </div>
-      <span class="muted small feed-when" title="${escapeHtml(fmtTime(e.ts))}">${agoSpan(e.ts)}</span>
+  list.innerHTML = evs.slice(0, 60).map((e) => {
+    const d = deviceByEvent(e);
+    const [sym, cls, msg] = eventParts(e, d ? d.name : (e.label || e.ip || "a device"));
+    const ip = e.type === "ip_change" || e.type === "mac_change" || !e.ip ? "" : ` <span class="d">${escapeHtml(e.ip)}</span>`;
+    return `<div class="line ${d ? "clickable" : ""}" ${d ? `data-key="${escapeHtml(d.key)}" role="button" tabindex="0"` : ""}>
+      <span class="ts" title="${escapeHtml(fmtTime(e.ts))}">${clock(e.ts)}</span>
+      <span class="sym ${cls}">[${sym}]</span>
+      <span class="msg">${msg}${ip}</span>
     </div>`;
   }).join("");
 }
 
-$("#act-list").addEventListener("click", (e) => {
-  const row = e.target.closest("[data-key]");
-  if (row && state.devices.some((d) => d.key === row.dataset.key)) openDevice(row.dataset.key);
+["#sec-list", "#act-list"].forEach((sel) => {
+  $(sel).addEventListener("click", (e) => {
+    const row = e.target.closest("[data-key]");
+    if (row) openDevice(row.dataset.key);
+  });
+  $(sel).addEventListener("keydown", (e) => {
+    const row = e.target.closest("[data-key]");
+    if (row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDevice(row.dataset.key); }
+  });
 });
 
-/* ---------------------- network info ---------------------- */
+/* ---------------------- network facts ---------------------- */
 
+// Local facts first (instant), then the public IP/provider, which needs an
+// internet lookup that can take a few seconds.
 function loadNetinfo() {
-  fetch("/api/netinfo").then((r) => r.json()).then((n) => {
-    const set = (id, v) => { $(id).textContent = v || "—"; };
-    set("#net-ssid", n.ssid);
+  const set = (id, v) => { $(id).textContent = v || "unknown"; };
+  fetch("/api/netinfo?public=0").then((r) => r.json()).then((n) => {
+    $("#net-ssid").textContent = n.ssid || "your network";
     set("#net-ip", n.cidr || n.local_ip);
     set("#net-gw", n.gateway);
-    set("#net-pub", n.public_ip);
-    set("#net-isp", n.isp);
     set("#net-dns", (n.dns || []).join(", "));
     state.gateway = n.gateway;
   }).catch(() => {});
+  fetch("/api/netinfo").then((r) => r.json()).then((n) => {
+    set("#net-pub", n.public_ip);
+    set("#net-isp", (n.isp || "").replace(/^AS\d+\s+/, ""));
+  }).catch(() => {});
 }
 
-/* ---------------------- device modal ---------------------- */
+/* ---------------------- inspector (side pane) ---------------------- */
 
 const TYPE_OPTIONS = [
-  ["unknown", "❓ Unknown"], ["router", "🌐 Router / Gateway"],
-  ["phone", "📱 Phone / Mobile"], ["computer", "🖥️ Computer"],
-  ["laptop", "💻 Laptop"], ["tv", "📺 TV / Streaming"],
-  ["speaker", "🔊 Smart speaker"], ["printer", "🖨️ Printer"],
-  ["nas", "💾 NAS / Storage"], ["camera", "📷 Camera"],
-  ["iot", "🔌 Smart home / IoT"], ["server", "🖧 Server"],
+  ["unknown", "unknown"], ["router", "router / mesh point"],
+  ["phone", "phone / tablet"], ["computer", "computer"],
+  ["laptop", "laptop"], ["tv", "tv / streaming stick"],
+  ["speaker", "smart speaker"], ["printer", "printer"],
+  ["nas", "network storage"], ["camera", "camera"],
+  ["iot", "smart home device"], ["server", "server"],
 ];
 
 const modal = $("#dev-modal");
-let modalKey = null, modalIp = null, modalDirty = false, modalLast = null;
+let modalKey = null, modalIp = null, modalDirty = false, lastFocus = null;
 
 $("#modal-close").addEventListener("click", closeModal);
-modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !modal.classList.contains("hidden")) closeModal();
-});
+$("#drawer-scrim").addEventListener("click", closeModal);
 ["#md-name", "#md-notes", "#md-type"].forEach((id) =>
   $(id).addEventListener("input", () => { modalDirty = true; }));
 
-function closeModal() { modal.classList.add("hidden"); modalKey = null; modalLast = null; }
+function closeModal() {
+  if (!modalKey && modal.classList.contains("hidden")) return;
+  modalKey = null;
+  modal.classList.remove("open");
+  const hide = () => modal.classList.add("hidden");
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) hide();
+  else setTimeout(hide, 220);
+  if (lastFocus) lastFocus.focus();
+}
 
 function openDevice(key) {
   modalDirty = false;
+  lastFocus = document.activeElement;
   $("#md-scan-out").textContent = "";
   $("#md-ping-out").textContent = "";
   fetch("/api/device/" + encodeURIComponent(key)).then((r) => r.json()).then((d) => {
@@ -389,28 +472,29 @@ function openDevice(key) {
     modalKey = d.key;
     renderModal(d, true);
     modal.classList.remove("hidden");
-  }).catch((err) => alert("Failed: " + err));
+    requestAnimationFrame(() => {
+      modal.classList.add("open");
+      $("#modal-close").focus();
+    });
+    $(".drawer").scrollTop = 0;
+  }).catch((err) => alert("couldn't load this device: " + err));
 }
 
-// Called on every store change while the modal is open, so it never shows
-// stale presence/ports. Leaves the editable fields alone once touched.
+// Called on every store change while the inspector is open, so it never
+// shows stale presence or ports. Leaves the editable fields alone once touched.
 function refreshModal() {
   if (!modalKey) return;
   const key = modalKey;
   fetch("/api/device/" + encodeURIComponent(key)).then((r) => r.json()).then((d) => {
     if (modalKey !== key) return;
-    if (d.error) {
-      $("#md-sub").textContent = "This device was removed.";
-      return;
-    }
+    if (d.error) { $("#md-status").textContent = "[ERR] this device was removed."; return; }
     renderModal(d, !modalDirty);
   }).catch(() => {});
 }
 
 function renderModal(d, fillInputs) {
   modalIp = d.ip;
-  modalLast = d;
-  $("#md-icon").textContent = d.icon || "❓";
+  $("#md-icon").textContent = d.icon || "";
   if (fillInputs) {
     $("#md-name").value = d.name || "";
     $("#md-notes").value = d.notes || "";
@@ -418,63 +502,46 @@ function renderModal(d, fillInputs) {
       ([k, lbl]) => `<option value="${k}" ${k === d.type ? "selected" : ""}>${lbl}</option>`
     ).join("");
   }
-  const mac = d.mac ? `${d.mac}${d.randomized ? " (randomized)" : ""}` : "MAC unknown";
-  $("#md-sub").textContent = `${d.ip} · ${mac}`;
   $("#md-wake").disabled = !d.mac;
 
-  const status = d.online
-    ? `🟢 Online · ${agoSpan(d.last_seen, "seen ")}`
-    : `⚪ Offline · ${agoSpan(d.last_seen, "last seen ")}`;
+  $("#md-status").innerHTML = d.online
+    ? `<span class="up">● up</span> <span class="dim">last answered ${agoSpan(d.last_seen)}</span>`
+    : `<span class="away">○ away</span> <span class="dim">last seen ${agoSpan(d.last_seen)}</span>`;
+
+  const sessions = (d.sessions || []).filter((s) => s[1] === null || s[1] > now() - DAY);
+  slotCount();   // makes sure charW is measured
+  const tlSlots = Math.max(24, Math.min(120, Math.floor(($("#md-timeline").clientWidth || 480) / charW)));
+  $("#md-timeline").innerHTML = `<span class="ph">${presenceText(sessions, d.first_seen, tlSlots)}</span>
+    <div class="ax"><span>-24h</span><span>-12h</span><span>now</span></div>`;
+
+  const mac = d.mac ? d.mac + (d.randomized ? " (private, rotates)" : "") : "unknown";
   const facts = [
-    ["Status", status],
-    ["Manufacturer", escapeHtml(d.vendor || "Unknown")],
-    ["Model", escapeHtml(d.model || "—")],
-    ["Hostname", escapeHtml(d.hostname || "—")],
-    ["First seen", escapeHtml(fmtTime(d.first_seen))],
-    ["Uptime", `${pct(d.uptime_24h)} today · ${pct(d.uptime_7d)} this week`],
-  ];
-  $("#md-facts").innerHTML = facts.map(([k, v]) => `<div class="md-fact"><b>${k}</b>${v}</div>`).join("");
+    ["ip", d.ip],
+    ["mac", mac],
+    ["maker", d.vendor || "unknown"],
+    ["model", d.model],
+    ["hostname", d.hostname],
+    ["kind", d.type_label],
+    ["first seen", fmtTime(d.first_seen)],
+    ["uptime", `${pct(d.uptime_24h)} today, ${pct(d.uptime_7d)} this week`],
+  ].filter(([, v]) => v);
+  $("#md-facts").innerHTML = facts.map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("");
 
-  $("#md-services").innerHTML = (d.services || []).length
-    ? (d.services || []).map((s) => `<span class="pill count">${escapeHtml(s)}</span>`).join("")
-    : "";
+  $("#md-services").textContent = (d.services || []).length ? "advertises: " + d.services.join(", ") : "";
 
-  $("#md-timeline").innerHTML = timelineHtml(d.sessions || []);
   renderPorts(d.ports_detail || [], d.ports_ts, d.ports_state);
 
   const evs = d.events || [];
   $("#md-events").innerHTML = evs.length
-    ? "<h3>Recent activity</h3>" + evs.slice().reverse().map((e) => {
-        const [lbl, cls, dflt] = EV[e.type] || ["CHANGE", "count", ""];
-        return `<div class="feed-row"><span class="pill ${cls}">${lbl}</span>
-          <div class="feed-body small">${escapeHtml(e.detail || dflt)}</div>
-          <span class="muted small feed-when" title="${escapeHtml(fmtTime(e.ts))}">${agoSpan(e.ts)}</span></div>`;
-      }).join("")
+    ? "<h3># history</h3><div class=\"log\">" + evs.slice().reverse().map((e) => {
+        const [sym, cls, msg] = eventParts(e, "it");
+        const t = new Date(e.ts * 1000);
+        const p2 = (n) => String(n).padStart(2, "0");
+        const stamp = `${p2(t.getMonth() + 1)}-${p2(t.getDate())} ${p2(t.getHours())}:${p2(t.getMinutes())}`;
+        return `<div class="line"><span class="ts" title="${escapeHtml(fmtTime(e.ts))}">${stamp}</span>
+          <span class="sym ${cls}">[${sym}]</span><span class="msg">${msg}</span></div>`;
+      }).join("") + "</div>"
     : "";
-}
-
-function timelineHtml(sessions) {
-  const end = now(), start = end - 86400;
-  const segs = sessions
-    .map(([a, b]) => [Math.max(a, start), b === null ? end : b])
-    .filter(([a, b]) => b > start && b > a)
-    .map(([a, b]) => {
-      const left = ((a - start) / 86400) * 100;
-      const width = Math.max(0.4, ((b - a) / 86400) * 100);
-      return `<span class="tl-seg" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></span>`;
-    }).join("");
-  // Presence history only exists since tracking began; say so instead of
-  // implying the device was offline before that.
-  const firstSeen = sessions.length ? sessions[0][0] : null;
-  const since = firstSeen && firstSeen > start
-    ? ` · tracked since ${new Date(firstSeen * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
-    : "";
-  const untracked = firstSeen && firstSeen > start
-    ? `<span class="tl-untracked" style="width:${(((firstSeen - start) / 86400) * 100).toFixed(2)}%"></span>`
-    : "";
-  return `<div class="tl-head muted small"><span>Presence, last 24 h${since}</span></div>
-    <div class="tl-bar" title="Green = online, striped = not tracked yet">${untracked}${segs}</div>
-    <div class="tl-axis muted small"><span>24 h ago</span><span>12 h</span><span>now</span></div>`;
 }
 
 function findingsHtml(p) {
@@ -496,32 +563,39 @@ function cvesHtml(p) {
   if (!p.cves || !p.cves.length) return "";
   return `<div class="cves">` + p.cves.map((c) => {
     const sev = scoreSev(c.cvss);
-    return `<span class="cve">
-      <a href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(c.id)}" target="_blank" rel="noopener">${escapeHtml(c.id)}</a>
-      <span class="score" style="color:var(--${sev})">${c.cvss ? Number(c.cvss).toFixed(1) : "?"}</span>
-    </span>`;
+    // KEV = confirmed exploited in the wild; EPSS = probability over next 30 days.
+    const kev = c.kev
+      ? `<span class="kev" title="${c.kev_ransomware ? "Used in ransomware campaigns" : "On CISA's Known Exploited Vulnerabilities list"}">KEV${c.kev_ransomware ? "+RANSOM" : ""}</span>`
+      : "";
+    const epss = (c.epss && c.epss >= 0.01)
+      ? `<span class="epss" title="EPSS: ${(c.epss * 100).toFixed(1)}% chance of exploitation in 30 days">EPSS ${Math.round(c.epss * 100)}%</span>`
+      : "";
+    return `<span class="cve"><a href="https://nvd.nist.gov/vuln/detail/${encodeURIComponent(c.id)}" target="_blank" rel="noopener">${escapeHtml(c.id)}</a><span class="score sev sev-${sev}">${c.cvss ? Number(c.cvss).toFixed(1) : "?"}</span>${kev}${epss}</span>`;
   }).join("") + `</div>`;
+}
+
+function portRowHtml(p) {
+  const ver = [p.product, p.version, p.extrainfo].filter(Boolean).join(" ");
+  const sev = p.severity || "info";
+  const ncve = (p.cves || []).length;
+  return `<div class="port"><div class="port-head">
+      <span class="port-num">${escapeHtml(p.port)}/${escapeHtml(p.protocol || "tcp")}</span>
+      <span class="port-svc">${escapeHtml(p.service || "unknown")}</span>
+      ${ver ? `<span class="port-ver">${escapeHtml(ver)}</span>` : ""}
+      <span class="sev sev-${sev}">${escapeHtml(sev)}${ncve ? ` · ${ncve} cve` : ""}</span>
+    </div>${findingsHtml(p)}${cvesHtml(p)}${scriptHtml(p)}</div>`;
 }
 
 function renderPorts(ports, ts, portsState) {
   let when;
-  if (portsState === "never") when = "not checked yet: queued for a background check, or press Scan ports";
-  else when = `checked ${agoSpan(ts)}` + (portsState === "stale" ? ' · <span class="stale-text">old, will refresh soon</span>' : "");
-  const head = `<h3>Open ports <span class="muted small">· ${when}</span></h3>`;
+  if (portsState === "never") when = "not checked yet: queued, or press c";
+  else when = `checked ${agoSpan(ts)}` + (portsState === "stale" ? ` <span class="stale-text">[old, re-check queued]</span>` : "");
+  const head = `<h3># open ports <span class="when">${when}</span></h3>`;
   if (!ports.length) {
-    $("#md-ports").innerHTML = head + (portsState === "never" ? "" : `<p class="muted small">No open ports found.</p>`);
+    $("#md-ports").innerHTML = head + (portsState === "never" ? "" : `<p class="dim">none.</p>`);
     return;
   }
-  $("#md-ports").innerHTML = head + ports.map((p) => {
-    const ver = [p.product, p.version].filter(Boolean).join(" ");
-    const cves = (p.cves || []).length ? ` · ${p.cves.length} CVE` : "";
-    return `<div class="port"><div class="port-head">
-        <span class="port-num">${escapeHtml(p.port)}/${escapeHtml(p.protocol || "tcp")}</span>
-        <span class="port-svc">${escapeHtml(p.service || "")}</span>
-        <span class="port-ver">${escapeHtml(ver)}</span>
-        <span class="pill sev-${p.severity || "info"}" style="margin-left:auto">${escapeHtml(p.severity || "info")}${cves}</span>
-      </div>${findingsHtml(p)}${cvesHtml(p)}${scriptHtml(p)}</div>`;
-  }).join("");
+  $("#md-ports").innerHTML = head + ports.map(portRowHtml).join("");
 }
 
 $("#md-save").addEventListener("click", () => {
@@ -533,69 +607,115 @@ $("#md-save").addEventListener("click", () => {
   }).then(() => { modalDirty = false; closeModal(); poll(); });
 });
 
-$("#md-ping").addEventListener("click", () => {
+function pingDevice() {
   if (!modalIp) return;
-  $("#md-ping-out").textContent = "pinging…";
+  $("#md-ping-out").textContent = `$ ping -c 3 ${modalIp} …`;
   fetch("/api/ping?ip=" + encodeURIComponent(modalIp)).then((r) => r.json()).then((p) => {
-    if (!p.ok) { $("#md-ping-out").textContent = "⚠ " + (p.error || "failed"); return; }
+    if (!p.ok) { $("#md-ping-out").textContent = "[ERR] ping failed: " + (p.error || "unknown error"); return; }
     $("#md-ping-out").textContent = p.reachable
-      ? `🟢 ${p.avg_ms ?? "?"} ms avg · ${p.loss}% loss`
-      : `🔴 no reply (${p.loss}% loss)`;
+      ? `[OK] replied in ${p.avg_ms ?? "?"} ms avg, ${p.loss}% loss`
+      : `[--] no reply (${p.loss}% loss). It may be asleep or ignore pings.`;
   });
-});
+}
+$("#md-ping").addEventListener("click", pingDevice);
 
-$("#md-wake").addEventListener("click", () => {
-  if (!modalKey) return;
+function wakeDevice() {
+  if (!modalKey || $("#md-wake").disabled) return;
   post("/api/device/" + encodeURIComponent(modalKey) + "/wake").then((d) => {
     $("#md-ping-out").textContent = d.error
-      ? "⚠ " + d.error
-      : "Wake-on-LAN packet sent. If the device supports it, it should come online within a minute.";
+      ? "[ERR] couldn't send the wake packet: " + d.error
+      : "[OK] wake-on-lan packet sent. If the device supports it, it shows up within a minute.";
   });
-});
+}
+$("#md-wake").addEventListener("click", wakeDevice);
 
 $("#md-forget").addEventListener("click", () => {
   if (!modalKey) return;
   const name = $("#md-name").value || modalIp;
-  if (!confirm(`Forget "${name}"? Its name, notes, port results and history are removed. If it's still on the network it will reappear as a new device.`)) return;
+  if (!confirm(`Forget ${name}? Its name, notes, port results and history are removed. If it's still on the network, it comes back as a new device.`)) return;
   fetch("/api/device/" + encodeURIComponent(modalKey), { method: "DELETE" })
     .then((r) => r.json()).then(() => { closeModal(); poll(); });
 });
 
 let devscanTimer = null;
 
-$("#md-scan").addEventListener("click", () => {
-  if (!modalKey) return;
+function checkPorts() {
+  if (!modalKey || $("#md-scan").disabled) return;
   const btn = $("#md-scan");
   btn.disabled = true;
   $("#md-scan-out").textContent = "starting…";
   post("/api/device/" + encodeURIComponent(modalKey) + "/scan", {
     profile: "standard", cve: true, scripts: $("#md-scripts").checked,
+    prioritize: $("#md-prioritize").checked,
   }).then((d) => {
-    if (d.error) { $("#md-scan-out").textContent = "⚠ " + d.error; btn.disabled = false; return; }
+    if (d.error) { $("#md-scan-out").textContent = "[ERR] " + d.error; btn.disabled = false; return; }
     pollDevscan(modalKey);
   });
-});
+}
+$("#md-scan").addEventListener("click", checkPorts);
 
 function pollDevscan(key) {
   clearInterval(devscanTimer);
   devscanTimer = setInterval(() => {
     fetch("/api/device/" + encodeURIComponent(key) + "/scan").then((r) => r.json()).then((s) => {
-      if (s.running) { $("#md-scan-out").textContent = "scanning ports (top 1000)…"; return; }
+      if (s.running) { $("#md-scan-out").textContent = `$ nmap -sV -Pn ${modalIp || ""} (top 1000 ports)…`; return; }
       clearInterval(devscanTimer);
       $("#md-scan").disabled = false;
       if (modalKey !== key) return;
-      if (s.error) { $("#md-scan-out").textContent = "⚠ " + s.error; return; }
+      if (s.error) { $("#md-scan-out").textContent = "[ERR] " + s.error; return; }
       const r = s.result || {};
       // `--open` omits a host with nothing open, so 0 ports can also mean
       // the host never answered; the backend can't tell these apart.
       const n = (r.ports || []).length;
       $("#md-scan-out").textContent = n
-        ? `found ${n} open port(s)`
-        : "no open ports found (host may be offline or firewalled)";
-      poll();   // store changed → grid, tiles and this modal refresh
+        ? `[OK] ${plural(n, "open port", "open ports")} found.`
+        : "[OK] no open ports (or the device didn't answer).";
+      poll();   // store changed: table, summary and this pane refresh
     }).catch(() => { clearInterval(devscanTimer); $("#md-scan").disabled = false; });
   }, 1500);
 }
+
+/* ---------------------- keyboard ---------------------- */
+
+const help = $("#help");
+function toggleHelp(show) { help.classList.toggle("hidden", !show); }
+help.addEventListener("click", (e) => { if (e.target === help) toggleHelp(false); });
+
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+  if (e.key === "Escape") {
+    if (!help.classList.contains("hidden")) { toggleHelp(false); return; }
+    if (modalKey) { closeModal(); return; }
+    if (typing) e.target.blur();
+    return;
+  }
+  if (typing) return;
+  if (!help.classList.contains("hidden")) { toggleHelp(false); }
+  if (modalKey) {
+    if (e.key === "c") checkPorts();
+    else if (e.key === "p") pingDevice();
+    else if (e.key === "w") wakeDevice();
+    return;
+  }
+  const filters = ["all", "online", "offline", "new", "issues"];
+  switch (e.key) {
+    case "/": e.preventDefault(); $("#dev-q").focus(); break;
+    case "j": case "ArrowDown": if (e.key === "j" || e.target.closest(".hrow")) { e.preventDefault(); moveSel(1); } break;
+    case "k": case "ArrowUp": if (e.key === "k" || e.target.closest(".hrow")) { e.preventDefault(); moveSel(-1); } break;
+    case "Enter":
+      // Focused rows/buttons handle Enter themselves.
+      if (!e.target.closest("button, a, [role=button]") && state.sel >= 0 && state.visible[state.sel]) {
+        openDevice(state.visible[state.sel].key);
+      }
+      break;
+    case "s": sweepNow(); break;
+    case "t": $("#st-run").click(); break;
+    case "?": toggleHelp(true); break;
+    default:
+      if (/^[1-5]$/.test(e.key)) setFilter(filters[+e.key - 1]);
+  }
+});
 
 /* ---------------------- full security scan ---------------------- */
 
@@ -616,7 +736,7 @@ $("#json-btn").addEventListener("click", downloadJson);
 function startScan(target) {
   resetView();
   statusEl.classList.remove("hidden");
-  statusText.textContent = "Submitting scan…";
+  statusText.textContent = "starting the scan…";
   $("#go").disabled = true;
 
   fetch("/api/scan", {
@@ -626,15 +746,16 @@ function startScan(target) {
       target: target,
       profile: $("#profile").value,
       cve: $("#cve").checked,
+      prioritize: $("#prioritize").checked,
       scripts: $("#scripts").checked,
     }),
   })
     .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
     .then(({ ok, d }) => {
-      if (!ok) { showError(d.error || "Scan rejected."); return; }
+      if (!ok) { showError(d.error || "the scan was refused."); return; }
       pollScan(d.scan_id);
     })
-    .catch((err) => showError("Request failed: " + err));
+    .catch((err) => showError("couldn't start the scan: " + err));
 }
 
 function pollScan(id) {
@@ -642,13 +763,13 @@ function pollScan(id) {
     fetch("/api/scan/" + id)
       .then((r) => r.json())
       .then((d) => {
-        elapsedEl.textContent = d.elapsed ? `(${d.elapsed}s)` : "";
+        elapsedEl.textContent = d.elapsed ? `${Math.round(d.elapsed)}s` : "";
         const labels = {
-          queued: "Queued…",
-          discovering: "Scanning hosts & services (nmap)…",
-          analysing: "Analysing risks & looking up CVEs…",
-          done: "Scan complete.",
-          error: "Error.",
+          queued: "waiting to start…",
+          discovering: "finding devices and checking their services (nmap -sV)…",
+          analysing: "looking for risks and known vulnerabilities…",
+          done: "scan finished.",
+          error: "the scan failed.",
         };
         statusText.textContent = labels[d.status] || d.status;
 
@@ -662,10 +783,10 @@ function pollScan(id) {
           poll();
         } else if (d.status === "error") {
           clearInterval(scanTimer);
-          showError(d.error || "Scan failed.");
+          showError(d.error || "the scan failed.");
         }
       })
-      .catch((err) => { clearInterval(scanTimer); showError("Lost connection: " + err); });
+      .catch((err) => { clearInterval(scanTimer); showError("lost contact with netaudit: " + err); });
   }, 1500);
 }
 
@@ -681,7 +802,7 @@ function showError(msg) {
   $("#go").disabled = false;
   $("#spinner").style.display = "none";
   statusEl.classList.remove("hidden");
-  statusText.innerHTML = `<span style="color:var(--critical)">⚠ ${escapeHtml(msg)}</span>`;
+  statusText.innerHTML = `<span style="color:var(--red)">[ERR] ${escapeHtml(msg)}</span>`;
 }
 
 function render(d) {
@@ -696,12 +817,12 @@ function render(d) {
   $("#s-high").textContent = s.by_severity.high;
   $("#s-med").textContent = s.by_severity.medium;
   $("#scan-meta").textContent =
-    `${d.meta.target} · ${d.meta.profile} · ${d.elapsed}s · ${new Date().toLocaleString()}`;
+    `${d.meta.target}, ${d.meta.profile}, took ${Math.round(d.elapsed)}s, finished ${new Date().toLocaleString()}`;
   summaryEl.classList.remove("hidden");
 
   if (!res.hosts.length) { emptyEl.classList.remove("hidden"); return; }
 
-  // Sort hosts by worst severity first.
+  // Worst first.
   const hosts = [...res.hosts].sort((a, b) => SEV_RANK[a.severity] - SEV_RANK[b.severity]);
   hosts.forEach((h) => resultsEl.appendChild(renderHost(h)));
 }
@@ -709,39 +830,22 @@ function render(d) {
 function renderHost(h) {
   const el = document.createElement("div");
   el.className = "host" + (h.severity === "info" ? " collapsed" : "");
-  const name = h.name && h.name !== h.ip ? ` · ${escapeHtml(h.name)}` : "";
-  const vendor = h.vendor && h.vendor !== h.name ? ` · ${escapeHtml(h.vendor)}` : "";
-
+  const name = h.name && h.name !== h.ip ? escapeHtml(h.name) : "";
   el.innerHTML = `
     <div class="host-head">
       <span class="host-ip">${escapeHtml(h.ip)}</span>
-      <span class="host-meta">${name}${vendor}</span>
+      <span class="host-meta">${name}</span>
       <span class="right">
-        <span class="pill count">${h.open_count} open</span>
-        ${h.cve_count ? `<span class="pill count">${h.cve_count} CVE</span>` : ""}
-        <span class="pill sev-${h.severity}">${h.severity}</span>
+        <span>${plural(h.open_count, "open port", "open ports")}</span>
+        ${h.cve_count ? `<span>${h.cve_count} cve</span>` : ""}
+        <span class="sev sev-${h.severity}">${escapeHtml(h.severity)}</span>
       </span>
     </div>
-    <div class="ports"></div>`;
-
+    <div class="ports-list"></div>`;
   el.querySelector(".host-head").addEventListener("click", () => el.classList.toggle("collapsed"));
-  const portsEl = el.querySelector(".ports");
-  if (!h.ports.length) portsEl.innerHTML = `<p class="muted">No open ports detected.</p>`;
-  h.ports.forEach((p) => portsEl.appendChild(renderPort(p)));
-  return el;
-}
-
-function renderPort(p) {
-  const el = document.createElement("div");
-  el.className = "port";
-  const ver = [p.product, p.version, p.extrainfo].filter(Boolean).join(" ");
-  el.innerHTML = `
-    <div class="port-head">
-      <span class="port-num">${escapeHtml(p.port)}/${escapeHtml(p.protocol)}</span>
-      <span class="port-svc">${escapeHtml(p.service || "unknown")}</span>
-      ${ver ? `<span class="port-ver">${escapeHtml(ver)}</span>` : ""}
-      <span class="pill sev-${p.severity}" style="margin-left:auto">${escapeHtml(p.severity)}</span>
-    </div>${findingsHtml(p)}${cvesHtml(p)}${scriptHtml(p)}`;
+  el.querySelector(".ports-list").innerHTML = h.ports.length
+    ? h.ports.map(portRowHtml).join("")
+    : `<p class="dim">no open ports.</p>`;
   return el;
 }
 
@@ -779,11 +883,11 @@ function loadHistory() {
     const list = $("#hist-list");
     const base = $("#hist-base"), head = $("#hist-head");
     if (!scans.length) {
-      list.innerHTML = `<p class="muted">No saved scans yet. Run a full security scan above.</p>`;
+      list.innerHTML = `<p class="dim">no full scans yet. Run one above to start a history.</p>`;
       base.innerHTML = head.innerHTML = "";
       return;
     }
-    const opt = (s) => `<option value="${escapeHtml(s.scan_id)}">${escapeHtml(s.target || "?")} · ${escapeHtml(fmtTime(s.saved_at))}</option>`;
+    const opt = (s) => `<option value="${escapeHtml(s.scan_id)}">${escapeHtml(s.target || "?")}, ${escapeHtml(fmtTime(s.saved_at))}</option>`;
     base.innerHTML = scans.map(opt).join("");
     head.innerHTML = scans.map(opt).join("");
     // Default: base = second-newest, head = newest (most useful diff).
@@ -793,13 +897,13 @@ function loadHistory() {
     list.innerHTML = scans.map((s) => {
       const sm = s.summary || {};
       const bs = sm.by_severity || {};
+      const worst = bs.critical ? `<span class="sev sev-critical">${bs.critical} crit</span>`
+        : bs.high ? `<span class="sev sev-high">${bs.high} high</span>` : "";
       return `<div class="hist-row">
-        <span class="dev-ip">${escapeHtml(s.target || "?")}</span>
-        <span class="muted">${escapeHtml(s.profile || "")}</span>
-        <span class="muted">${sm.hosts || 0} hosts · ${sm.open_ports || 0} ports · ${sm.cves || 0} CVE</span>
-        ${bs.critical ? `<span class="pill sev-critical">${bs.critical}C</span>` : ""}
-        ${bs.high ? `<span class="pill sev-high">${bs.high}H</span>` : ""}
-        <span class="dev-first muted" title="${escapeHtml(fmtTime(s.saved_at))}">${agoSpan(s.saved_at)}</span>
+        <span style="color:var(--bright)">${escapeHtml(s.target || "?")}</span>
+        <span class="dim">${plural(sm.hosts || 0, "host", "hosts")}, ${plural(sm.open_ports || 0, "open port", "open ports")}</span>
+        ${worst}
+        <span class="when" title="${escapeHtml(fmtTime(s.saved_at))}">${agoSpan(s.saved_at)}</span>
       </div>`;
     }).join("");
   }).catch(() => {});
@@ -808,29 +912,29 @@ function loadHistory() {
 function renderDiff(d) {
   const out = $("#diff-out");
   out.classList.remove("hidden");
-  if (d.error) { out.innerHTML = `<p class="muted">⚠ ${escapeHtml(d.error)}</p>`; return; }
+  if (d.error) { out.innerHTML = `<p class="dim">[ERR] ${escapeHtml(d.error)}</p>`; return; }
   if (!d.changed) {
-    out.innerHTML = `<p class="diff-none">✓ No changes between these two scans.</p>`;
+    out.innerHTML = `<p class="diff-none">[OK] nothing changed between these two scans.</p>`;
     return;
   }
-  let h = `<h3>Changes</h3>`;
+  let h = `<h3># diff</h3>`;
   if (d.new_hosts.length) {
-    h += `<div class="diff-block"><span class="pill sev-high">NEW HOSTS</span> ` +
-      d.new_hosts.map((x) => `${escapeHtml(x.ip)} (ports ${x.ports.join(", ") || "none"})`).join("; ") + `</div>`;
+    h += `<div class="diff-block"><span style="color:var(--magenta)">[+] new hosts</span> ` +
+      d.new_hosts.map((x) => `${escapeHtml(x.ip)} (${x.ports.length ? "ports " + x.ports.join(", ") : "no open ports"})`).join("; ") + `</div>`;
   }
   if (d.gone_hosts.length) {
-    h += `<div class="diff-block"><span class="pill sev-info">GONE</span> ${d.gone_hosts.map(escapeHtml).join(", ")}</div>`;
+    h += `<div class="diff-block"><span class="dim">[-] gone</span> ${d.gone_hosts.map(escapeHtml).join(", ")}</div>`;
   }
   d.host_changes.forEach((hc) => {
-    h += `<div class="diff-block"><strong>${escapeHtml(hc.ip)}</strong>`;
+    h += `<div class="diff-block"><span style="color:var(--bright)">${escapeHtml(hc.ip)}</span>`;
     if (hc.new_ports.length)
-      h += `<div><span class="pill sev-high">OPENED</span> ` +
-        hc.new_ports.map((p) => `${p.port}/${escapeHtml(p.service || "")}`).join(", ") + `</div>`;
+      h += `<div><span class="sev sev-high">opened</span> ` +
+        hc.new_ports.map((p) => `${p.port} ${escapeHtml(p.service || "")}`).join(", ") + `</div>`;
     if (hc.closed_ports.length)
-      h += `<div><span class="pill sev-low">CLOSED</span> ` +
-        hc.closed_ports.map((p) => `${p.port}/${escapeHtml(p.service || "")}`).join(", ") + `</div>`;
+      h += `<div><span class="sev sev-low">closed</span> ` +
+        hc.closed_ports.map((p) => `${p.port} ${escapeHtml(p.service || "")}`).join(", ") + `</div>`;
     if (hc.new_cves.length)
-      h += `<div><span class="pill sev-high">NEW CVE</span> ` +
+      h += `<div><span class="sev sev-high">new cves</span> ` +
         hc.new_cves.map((c) => `${escapeHtml(c.id)} (${c.cvss})`).join(", ") + `</div>`;
     h += `</div>`;
   });
@@ -842,8 +946,9 @@ function renderDiff(d) {
 let stTimer = null;
 
 $("#st-run").addEventListener("click", () => {
+  if ($("#st-run").disabled) return;
   post("/api/speedtest/start").then((d) => {
-    if (d.error) { $("#st-status").textContent = "⚠ " + d.error; return; }
+    if (d.error) { $("#st-status").textContent = "[ERR] " + d.error; return; }
     $("#st-run").disabled = true;
     pollSpeedtest();
   });
@@ -854,9 +959,9 @@ function pollSpeedtest() {
   stTimer = setInterval(() => {
     fetch("/api/speedtest/status").then((r) => r.json()).then((s) => {
       if (s.running) {
-        const labels = { starting: "Starting…", latency: "Measuring latency…",
-          download: "Testing download…", upload: "Testing upload…" };
-        $("#st-status").textContent = labels[s.phase] || "Testing…";
+        const labels = { starting: "starting…", latency: "measuring latency…",
+          download: "testing download…", upload: "testing upload…" };
+        $("#st-status").textContent = labels[s.phase] || "testing…";
       } else {
         clearInterval(stTimer);
         $("#st-run").disabled = false;
@@ -868,42 +973,34 @@ function pollSpeedtest() {
 }
 
 function renderSpeedtest(r, history) {
-  if (r && r.error) { $("#st-status").textContent = "⚠ " + r.error; }
+  if (r && r.error) $("#st-status").textContent = "[ERR] " + r.error;
   const ok = r && !r.error ? r : (history || []).slice(-1)[0];
+  const fmt = (v) => (v === null || v === undefined ? "–" : Math.round(v));
   if (ok) {
-    const fmt = (v) => (v === null || v === undefined ? "—" : v);
     $("#st-down").textContent = fmt(ok.download_mbps);
     $("#st-up").textContent = fmt(ok.upload_mbps);
     $("#st-lat").textContent = fmt(ok.latency_ms);
-    $("#st-jit").textContent = fmt(ok.jitter_ms);
-    $("#st-when").innerHTML = ok.ts ? `last test ${agoSpan(ok.ts)} · ${escapeHtml(ok.server || "")}` : "";
-    $("#t-speed").textContent = `${fmt(ok.download_mbps)} ↓`;
-    $("#t-speed-s").innerHTML = `${fmt(ok.upload_mbps)} ↑ · ${fmt(ok.latency_ms)} ms · ${agoSpan(ok.ts)}`;
+    $("#st-jit").textContent = ok.jitter_ms ?? "–";
+    $("#st-when").innerHTML = ok.ts ? `# tested ${agoSpan(ok.ts)} via ${escapeHtml(ok.server || "?")}` : "";
   } else {
-    $("#t-speed").textContent = "–";
-    $("#t-speed-s").textContent = "run a speed test";
+    $("#st-when").textContent = "# not tested yet";
   }
   renderSpark(history || []);
 }
 
+// Download history as a text sparkline.
 function renderSpark(hist) {
-  const pts = hist.filter((h) => typeof h.download_mbps === "number");
+  const pts = hist.filter((h) => typeof h.download_mbps === "number").slice(-24);
   const wrap = $("#st-hist");
   if (pts.length < 2) { wrap.classList.add("hidden"); return; }
   wrap.classList.remove("hidden");
-  const max = Math.max(...pts.map((p) => p.download_mbps)) || 1;
-  const W = 300, H = 48, pad = 4;
-  const xy = pts.map((p, i) => [
-    pad + (i / (pts.length - 1)) * (W - 2 * pad),
-    H - pad - (p.download_mbps / max) * (H - 2 * pad),
-  ]);
-  const line = xy.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const area = `${pad},${H - pad} ${line} ${(W - pad).toFixed(1)},${H - pad}`;
-  $("#st-spark").innerHTML =
-    `<polygon points="${area}" class="spark-area"/><polyline points="${line}" class="spark-line"/>` +
-    xy.map(([x, y], i) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.2" class="spark-dot"><title>${pts[i].download_mbps} Mbps · ${fmtTime(pts[i].ts)}</title></circle>`).join("");
-  const min = Math.min(...pts.map((p) => p.download_mbps));
-  $("#st-hist-range").textContent = `${pts.length} tests · ${min}–${max} Mbps`;
+  const bars = "▁▂▃▄▅▆▇█";
+  const vals = pts.map((p) => p.download_mbps);
+  const min = Math.min(...vals), max = Math.max(...vals);
+  $("#st-spark").textContent = vals.map((v) =>
+    bars[max === min ? 4 : Math.round(((v - min) / (max - min)) * 7)]).join("");
+  $("#st-spark").title = pts.map((p) => `${fmtTime(p.ts)}: ${p.download_mbps} Mbps`).join("\n");
+  $("#st-hist-range").textContent = `${Math.round(min)}–${Math.round(max)} Mbps, last ${pts.length}`;
 }
 
 /* ---------------------- settings ---------------------- */
@@ -934,7 +1031,7 @@ function fillSettings(d) {
 
 $("#set-form").addEventListener("submit", (e) => {
   e.preventDefault();
-  $("#set-msg").textContent = "Saving…";
+  $("#set-msg").textContent = "saving…";
   post("/api/settings", {
     live: $("#set-live").checked,
     alerts: $("#set-alerts").checked,
@@ -944,17 +1041,17 @@ $("#set-form").addEventListener("submit", (e) => {
     port_refresh_hours: $("#set-port-hours").value,
     forget_randomized_days: $("#set-forget").value,
   }).then((d) => {
-    if (d.error) { $("#set-msg").textContent = "⚠ " + d.error; return; }
+    if (d.error) { $("#set-msg").textContent = "[ERR] " + d.error; return; }
     fillSettings(d);
-    $("#set-msg").textContent = "✓ Saved.";
+    $("#set-msg").textContent = "[OK] config saved.";
     poll();
   });
 });
 
 $("#set-reset").addEventListener("click", () => {
-  if (!confirm("Forget every known device and all activity? Names and notes you've saved are kept. The next scan rebuilds the device list silently.")) return;
+  if (!confirm("Start a new baseline? Every device and all history are forgotten (names and notes you've saved are kept). The next sweep rebuilds the list without flagging anything as new.")) return;
   post("/api/baseline/reset").then((d) => {
-    $("#set-msg").textContent = d.error ? "⚠ " + d.error : "✓ Baseline reset. Rescanning…";
+    $("#set-msg").textContent = d.error ? "[ERR] " + d.error : "[OK] new baseline started. Sweeping now…";
     poll();
   });
 });
