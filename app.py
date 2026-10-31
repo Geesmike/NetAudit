@@ -22,6 +22,7 @@ import uuid
 from flask import Flask, Response, jsonify, render_template, request
 
 import analysis
+import bluetooth
 import devices as devices_mod
 import engine
 import fingerprint
@@ -492,6 +493,24 @@ def api_router():
         return jsonify(nettools.router_check(gw))
     except scanner.ScopeError as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+# ---------------------------------------------------------------------------
+# Bluetooth presence watch
+# ---------------------------------------------------------------------------
+
+@app.route("/api/bluetooth")
+def api_bluetooth():
+    return jsonify(bluetooth.summary())
+
+
+@app.route("/api/bluetooth/scan", methods=["POST"])
+def api_bluetooth_scan():
+    macs = [e["mac"] for e in monitor.load_known().get("devices", {}).values() if e.get("mac")]
+    res = bluetooth.watch(macs, settings.load()["bluetooth_min_rssi"])
+    if res["events"] and settings.load()["alerts"]:
+        monitor.notify_events(res["events"])
+    return jsonify({**bluetooth.summary(), "error": res["error"]}), (400 if res["error"] else 200)
 
 
 # ---------------------------------------------------------------------------

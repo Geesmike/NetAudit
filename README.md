@@ -37,6 +37,8 @@ detected software against known CVEs.
 - **Network tools** (`netaudit tools`): internet check with outage log, DNS
   lookup per resolver, traceroute, and a read-only router check that lists
   UPnP port forwards. Each runs only when you press it.
+- **Bluetooth watch** (opt-in): notices nearby devices that may not be on your
+  Wi-Fi, and names Wi-Fi devices from their Bluetooth radio (see below).
 - **Network panel**: WiFi SSID, local + public IP, ISP, gateway, DNS.
 - **Internet speed test** (Cloudflare) with a history chart, on demand or on
   a schedule.
@@ -175,6 +177,30 @@ The router check lists what UPnP has forwarded. It can't see forwards you set
 up by hand or test what's reachable from outside: that would need a server
 outside your network.
 
+## Bluetooth watch
+
+Turn on **listen for nearby bluetooth devices** under **netaudit config**, or use
+**listen now** under **netaudit bluetooth**. No sudo is needed, and it only
+listens: it never pairs with or connects to anything, and nothing leaves your
+computer. It stays quiet for the first hour while it learns what's normal.
+
+- **Stable addresses** (fridges, TVs, headphones, trackers): stored in
+  `data/bluetooth.json`, with one alert the first time each is heard with a
+  strong signal. Paired devices and devices already on your Wi-Fi don't alert.
+- **Rotating addresses** (most phones): they change every few minutes, so
+  they're only counted and never stored. You get an alert when more than usual
+  are close by for two scans in a row.
+
+**This is a hint that someone may have arrived, not proof.** A phone that isn't
+advertising won't be heard, even when it's in the room. Signal strength is only
+a rough guide to distance, so a neighbour's device can look close. It also can't
+tell you who someone is, and it listens for 12 seconds per sweep, so a short
+visit can be missed. It uses this one laptop's radio, which may slow Wi-Fi a
+little while listening if the two share a chip.
+
+Only use it to look after your own home, and tell people who live with or visit
+you that it's running.
+
 ## Compared with Fing
 
 NetAudit is an independent implementation built from Fing's public feature
@@ -236,6 +262,7 @@ speed-test math, NetBIOS/WS-Discovery/certificate parsing, and outage logic. UI 
 | `lanid.py` | mDNS, UPnP, NetBIOS and WS-Discovery identification |
 | `fingerprint.py` | TLS certificate, web page and Cast/Roku probes |
 | `nettools.py` | internet check + outage log, DNS, traceroute, router check |
+| `bluetooth.py` | Bluetooth presence watch and Wi-Fi name linking |
 | `templates/index.html`, `static/` | dashboard UI |
 | `run.sh` | venv bootstrap + launcher |
 

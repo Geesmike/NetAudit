@@ -55,6 +55,7 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 | `lanid.py` | mDNS / UPnP / NetBIOS / WS-Discovery names, models, services (LAN-only, stdlib) |
 | `fingerprint.py` | TLS cert (own DER parser), web page, Cast/Roku probes on open ports |
 | `nettools.py` | internet check + outage log, DNS, traceroute, read-only UPnP router check |
+| `bluetooth.py` | opt-in Bluetooth presence watch via `bluetoothctl` + `busctl` (no root, listen-only) |
 | `scanner.py` | nmap orchestration, XML parse, ARP table, **scope validation** |
 | `analysis.py` | risk heuristics + CVE enrichment (CIRCL) + disk cache |
 | `devices.py` | inventory/enrich, labels, ports store, forget/prune, overview, WoL, CSV |
@@ -131,6 +132,10 @@ overview / events only when `monitor.rev()` moved (every store write calls
 - **The router check must stay read-only**: only IGD `Get*` SOAP actions, only to
   the default gateway. Never add `AddPortMapping`/`DeletePortMapping`.
 - **Never add device blocking via ARP spoofing**, even though Fing does it.
+- **Bluetooth stays listen-only**: never pair or connect. Rotating addresses are
+  counted, never stored, because a stored one identifies nothing and would only
+  log strangers. RSSI exists on a device only while discovery is running, so
+  `bluetooth.scan` must read D-Bus before `bluetoothctl` exits.
 
 ## Working-in-this-session gotchas (environment, not code)
 
@@ -153,6 +158,7 @@ overview / events only when `monitor.rev()` moved (every store write calls
 vendors) · `device_labels.json` · `device_ports.json` · `settings.json`
 · `speedtest_last.json` + `speedtest_history.json` (newest 100)
 · `internet_log.json` (outages, newest 200)
+· `bluetooth.json` (stable-address devices, 30 days; recent rotating counts)
 · `netaudit.pid` + `netaudit.log`.
 
 `device_ports.json` is the per-device port store (`{key: {ports, severity, ts, profile, last_open, probe}}`),
@@ -195,6 +201,8 @@ defensive-only charter above.
    checkbox), OFF by default; cached ~1 day (`kev_cache.json`/`epss_cache.json`),
    degrades to stale/empty offline. Background sweeps never set it, so the
    always-on engine stays fully local.
+
+Local radio only: Bluetooth listening (`bluetooth.py`), opt-in via `bluetooth_watch`.
 
 LAN-only (never leaves the local segment): mDNS (5353), SSDP (1900), NetBIOS
 (137) and WS-Discovery (3702) queries plus UPnP description fetches from

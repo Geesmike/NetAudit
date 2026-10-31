@@ -378,7 +378,7 @@ def enrich(entry: dict, gateway: str | None = None,
     services = list(dict.fromkeys((ident.get("services") or []) + (probe.get("services") or [])))
     model = ident.get("model") or probe.get("model")
     tkey = lab.get("type") or identify.guess_type(
-        vend, hostname or entry.get("hostname"), port_ints, ip, gateway,
+        vend, hostname or ident.get("name") or entry.get("hostname"), port_ints, ip, gateway,
         services=services, model=model)
     desc = identify.describe(tkey)
     randomized = bool(mac and oui.is_locally_administered(mac))

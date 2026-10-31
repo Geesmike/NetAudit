@@ -7,6 +7,8 @@ dashboard never shows stale data:
   every sweep (default 2 min):
     1. discovery    nmap ping sweep + fresh ARP entries (scanner.discover_detailed)
     2. identify     mDNS / UPnP names, models, services (lanid.identify)
+    2b. bluetooth   opt-in: listen for nearby devices that may not be on Wi-Fi
+                    (bluetooth.py), and name Wi-Fi devices from their Bluetooth radio
     3. merge        presence store: online/offline with a 2-sweep grace,
                     sessions, IP/MAC changes, new-device events (monitor.merge_sweep)
     4. tidy         drop long-gone randomized-MAC ghosts and orphan port records
@@ -26,6 +28,7 @@ from __future__ import annotations
 import threading
 import time
 
+import bluetooth
 import devices
 import lanid
 import monitor
@@ -159,6 +162,12 @@ class LiveEngine:
             found = scanner.discover_detailed(target)
             self.phase = "identifying devices"
             ident = lanid.identify([d["ip"] for d in found if d.get("ip")])
+            if s["bluetooth_watch"]:
+                self.phase = "listening for Bluetooth devices"
+                bt = bluetooth.watch([d["mac"] for d in found if d.get("mac")], s["bluetooth_min_rssi"])
+                if bt["events"] and s["alerts"]:
+                    monitor.notify_events(bt["events"])
+            bluetooth.link_wifi(found, ident)
             ingest(found, target, authoritative=True, ident=ident, alerts=s["alerts"])
             devices.prune_ghosts(s["forget_randomized_days"])
             devices.prune_orphan_ports()

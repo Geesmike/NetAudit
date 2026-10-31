@@ -366,6 +366,7 @@ const EV_GROUPS = {
   identity: ["ip_change", "mac_change", "ip_conflict"],
   new_port: ["new_port", "closed_port"],
   internet: ["internet_down", "internet_up"],
+  bluetooth: ["bt_new_device", "bt_crowd"],
 };
 
 function eventParts(e, name) {
@@ -379,6 +380,8 @@ function eventParts(e, name) {
     case "mac_change": return ["~", "ident", `${n} changed hardware address <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "closed_port": return ["-", "port", `${n} ${escapeHtml(e.detail || "closed a port")}`];
     case "ip_conflict": return ["!", "port", `${n} ${escapeHtml(e.detail || "took over an address")}`];
+    case "bt_new_device": return ["+", "new", `${n} showed up nearby <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "bt_crowd": return ["!", "new", `<b>more phones nearby than usual</b> <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "internet_down": return ["↓", "down", `<b>internet</b> went down <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "internet_up": return ["↑", "up", `<b>internet</b> came back`];
     default: return ["*", "", `${n} ${escapeHtml(e.detail || "changed")}`];
@@ -1052,6 +1055,8 @@ function fillSettings(d) {
   selectValue("#set-forget", s.forget_randomized_days);
   $("#set-internet").checked = s.internet_watch;
   selectValue("#set-speed", s.speedtest_hours);
+  $("#set-bt").checked = s.bluetooth_watch;
+  selectValue("#set-bt-rssi", s.bluetooth_min_rssi);
 }
 
 $("#set-form").addEventListener("submit", (e) => {
@@ -1067,6 +1072,8 @@ $("#set-form").addEventListener("submit", (e) => {
     forget_randomized_days: $("#set-forget").value,
     internet_watch: $("#set-internet").checked,
     speedtest_hours: $("#set-speed").value,
+    bluetooth_watch: $("#set-bt").checked,
+    bluetooth_min_rssi: $("#set-bt-rssi").value,
   }).then((d) => {
     if (d.error) { $("#set-msg").textContent = "[ERR] " + d.error; return; }
     fillSettings(d);
@@ -1140,6 +1147,39 @@ $("#tool-dns-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const n = $("#tool-dns").value.trim();
   runTool(`dns ${n}`, "/api/dns?name=" + encodeURIComponent(n), fmtDns);
+});
+
+/* ---------------------- bluetooth ---------------------- */
+
+function renderBluetooth(d) {
+  const bits = [];
+  if (d.last_error || d.error) bits.push(`[ERR] ${d.error || d.last_error}`);
+  if (d.last_scan) bits.push(`last listened ${fmtTime(d.last_scan)}`);
+  if (d.close_now !== null && d.close_now !== undefined) {
+    bits.push(`${d.close_now} rotating-address device(s) close by` + (d.close_usual === null ? "" : `, usually ${d.close_usual}`));
+  }
+  if (d.learning_until) bits.push(`learning what's normal until ${fmtTime(d.learning_until)}, no alerts yet`);
+  $("#bt-status").textContent = bits.join(" · ") || "not scanned yet.";
+  $("#bt-list").innerHTML = (d.devices || []).map((x) => {
+    const tags = [x.vendor, x.mine && "paired", x.wifi_mac && `on wifi as ${x.wifi_mac}`].filter(Boolean).join(" · ");
+    const when = x.heard_now ? `${x.rssi} dBm` : `last heard ${fmtTime(x.last_seen)}`;
+    return `<div class="line"><span class="ts" title="${escapeHtml(fmtTime(x.last_seen))}">${clock(x.last_seen)}</span>
+      <span class="sym ${x.heard_now ? "up" : ""}">[${x.heard_now ? "●" : "·"}]</span>
+      <span class="msg"><b>${escapeHtml(x.name || x.address)}</b> <span class="d">${escapeHtml(x.address)} · ${escapeHtml(when)}${tags ? " · " + escapeHtml(tags) : ""}</span></span></div>`;
+  }).join("");
+}
+
+function loadBluetooth() {
+  fetch("/api/bluetooth").then((r) => r.json()).then(renderBluetooth).catch(() => {});
+}
+
+$("#bt-tool").addEventListener("toggle", () => { if ($("#bt-tool").open) loadBluetooth(); });
+$("#bt-scan").addEventListener("click", () => {
+  $("#bt-scan").disabled = true;
+  $("#bt-status").textContent = "listening for 12 seconds…";
+  post("/api/bluetooth/scan").then(renderBluetooth)
+    .catch(() => { $("#bt-status").textContent = "[ERR] request failed"; })
+    .finally(() => { $("#bt-scan").disabled = false; });
 });
 
 /* ---------------------- boot ---------------------- */

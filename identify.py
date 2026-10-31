@@ -70,6 +70,7 @@ _HOST_HINTS = [
     (("echo", "alexa", "homepod", "sonos", "nest-mini", "google-home"), "speaker"),
     (("printer", "print", "epson", "brother", "canon", "hp-"), "printer"),
     (("cam", "doorbell"), "camera"),
+    (("fridge", "refrigerator", "washer", "dryer", "dishwasher", "oven"), "iot"),
     (("eero", "router", "gateway", "mesh", "orbi", "deco"), "router"),
     (("nas", "synology", "diskstation", "qnap"), "nas"),
     (("raspberrypi", "pihole", "homeassistant", "server"), "server"),

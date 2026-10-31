@@ -13,8 +13,10 @@ import storage  # noqa: E402
 
 def isolate(tmp):
     """Point every data store at a temp dir."""
+    import bluetooth
     import nettools
     import settings
+    bluetooth.STORE_FILE = os.path.join(tmp, "bluetooth.json")
     nettools.LOG_FILE = os.path.join(tmp, "internet_log.json")
     monitor.DATA_DIR = tmp
     monitor.KNOWN_FILE = os.path.join(tmp, "known.json")

@@ -25,6 +25,8 @@ DEFAULTS = {
     "forget_randomized_days": 3,  # drop offline randomized-MAC ghosts after N days (0 = never)
     "internet_watch": False,    # check internet each sweep and log outages (external calls)
     "speedtest_hours": 0,       # automatic speed test every N hours (0 = off; external calls)
+    "bluetooth_watch": False,   # listen for nearby Bluetooth devices each sweep
+    "bluetooth_min_rssi": -70,  # signal (dBm) at or above which a device counts as close
 }
 
 # Clamp ranges so the engine stays sane whatever is posted.
@@ -33,6 +35,7 @@ _LIMITS = {
     "port_refresh_hours": (1, 24 * 14),
     "forget_randomized_days": (0, 365),
     "speedtest_hours": (0, 24 * 7),
+    "bluetooth_min_rssi": (-100, -30),
 }
 
 _LOCK = threading.Lock()

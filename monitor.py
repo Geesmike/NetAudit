@@ -12,6 +12,7 @@ log (data/monitor_events.json), and folds each network sweep into them:
   * a new device answers at an online
     device's IP while that device is silent  -> "ip_conflict" (possible spoofing)
   * a port scan finds ports opened / closed  -> "new_port" / "closed_port" (devices.py)
+  * a Bluetooth device or crowd shows up     -> "bt_new_device" / "bt_crowd" (bluetooth.py)
   * the internet connection fails / recovers -> "internet_down" / "internet_up" (nettools.py)
 
 Identity is keyed by MAC when available (stable across DHCP), else by IP.
@@ -308,6 +309,8 @@ def notify_events(events: list[dict]) -> None:
         "new_port": "⚠ New open port",
         "mac_change": "⚠ MAC address changed",
         "ip_conflict": "⚠ Possible IP conflict or spoofing",
+        "bt_new_device": "New Bluetooth device nearby",
+        "bt_crowd": "More phones nearby than usual",
         "internet_down": "Internet connection lost",
         "internet_up": "Internet connection restored",
         "device_offline": "Device went offline",
@@ -315,6 +318,7 @@ def notify_events(events: list[dict]) -> None:
     }
     urgencies = {"new_port": "critical", "mac_change": "critical", "ip_conflict": "critical",
                  "internet_down": "critical", "internet_up": "low",
+                 "bt_new_device": "critical", "bt_crowd": "critical",
                  "device_offline": "normal", "device_online": "low"}
     for e in others:
         notify(titles.get(e["type"], "Network change"),
