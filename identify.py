@@ -34,6 +34,10 @@ def _from_services(services: set[str], model: str, h: str, v: str) -> str | None
     """Advertised mDNS services are the strongest signal we get."""
     if services & {"_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"}:
         return "printer"
+    if services & {"_wsd-print", "_wsd-scan"}:
+        return "printer"
+    if "_onvif" in services:
+        return "camera"
     if "_meshcop._udp" in services:
         return "router"            # Thread border router = mesh AP (eero, Nest Wifi)
     if "_googlecast._tcp" in services:
@@ -52,7 +56,7 @@ def _from_services(services: set[str], model: str, h: str, v: str) -> str | None
         return "phone"
     if services & {"_hap._tcp", "_homekit._tcp", "_matter._tcp"}:
         return "iot"
-    if services & {"_workstation._tcp", "_smb._tcp", "_afpovertcp._tcp"}:
+    if services & {"_workstation._tcp", "_smb._tcp", "_afpovertcp._tcp", "_wsd-computer"}:
         return "computer"
     return None
 
@@ -142,8 +146,14 @@ def guess_type(vendor: str | None, hostname: str | None,
     if any(iv in v for iv in iot_vendors):
         return "iot"
 
-    # Port-driven
-    if _has(ports, 445, 139, 3389, 5900):
+    # 62078 is Apple's device-sync service, only ever on iPhones and iPads. This
+    # names them even behind a private MAC, where the vendor can't.
+    if _has(ports, 62078):
+        return "phone"
+
+    # Port-driven. Answering NetBIOS is a weak signal, so it comes this late:
+    # a NAS named "diskstation" answers too and has already matched above.
+    if _has(ports, 445, 139, 3389, 5900) or "_netbios" in (services or []):
         return "computer"
     if ports == [22] or (22 in ports and len(ports) <= 2):
         return "server"

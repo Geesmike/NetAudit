@@ -9,7 +9,10 @@ log (data/monitor_events.json), and folds each network sweep into them:
   * it comes back                            -> "device_online"
   * a known device moves to a new IP         -> "ip_change"
   * an IP-keyed device's MAC changes         -> "mac_change"
-  * a background port scan finds new ports   -> "new_port"   (see engine.py)
+  * a new device answers at an online
+    device's IP while that device is silent  -> "ip_conflict" (possible spoofing)
+  * a port scan finds ports opened / closed  -> "new_port" / "closed_port" (devices.py)
+  * the internet connection fails / recovers -> "internet_down" / "internet_up" (nettools.py)
 
 Identity is keyed by MAC when available (stable across DHCP), else by IP.
 Each device also keeps presence sessions ([start, end] pairs, last 7 days) so
@@ -180,6 +183,7 @@ def merge_sweep(devices: list[dict], target: str, *, authoritative: bool,
         if e.get("ip"):
             by_ip[e["ip"]] = k
 
+    conflicts: list[tuple[str, str]] = []   # (previous holder's key, new key)
     seen: set[str] = set()
     for dev in devices:
         ip, mac = dev.get("ip"), (dev.get("mac") or "").lower() or None
@@ -197,6 +201,8 @@ def merge_sweep(devices: list[dict], target: str, *, authoritative: bool,
         if k in seen:
             continue
         seen.add(k)
+        if mac and by_ip.get(ip) not in (None, k):
+            conflicts.append((by_ip[ip], k))
 
         if k in kmap:
             entry = kmap[k]
@@ -230,6 +236,15 @@ def merge_sweep(devices: list[dict], target: str, *, authoritative: bool,
             new = {f: v for f, v in ident[ip].items() if v}
             entry["ident"] = {**prev, **new, "ts": now}
         _open_session(entry, now)
+
+    # An online device's IP answering from a different MAC, with the device
+    # itself silent, is a takeover or ARP spoof rather than a DHCP reassignment
+    # (those only recycle addresses of devices long gone).
+    for old_key, k in conflicts:
+        old = kmap.get(old_key)
+        if old and old_key not in seen and old.get("mac") and old.get("online", True):
+            record("ip_conflict", k, kmap[k],
+                   f"now answers at {kmap[k].get('ip')}, which belonged to {old['mac']}")
 
     # Drop IP-keyed twins of devices now known by MAC (older versions created
     # one whenever a sweep missed a device's MAC). Labels/ports move along.
@@ -278,7 +293,7 @@ def baseline_time(known: dict) -> float | None:
 def notify_events(events: list[dict]) -> None:
     """Fire desktop notifications for a batch of change events."""
     new_devs = [e for e in events if e["type"] == "new_device"]
-    others = [e for e in events if e["type"] not in ("new_device", "ip_change")]
+    others = [e for e in events if e["type"] not in ("new_device", "ip_change", "closed_port")]
 
     if len(new_devs) == 1:
         notify("⚠ New device on your network", new_devs[0]["label"],
@@ -292,10 +307,14 @@ def notify_events(events: list[dict]) -> None:
     titles = {
         "new_port": "⚠ New open port",
         "mac_change": "⚠ MAC address changed",
+        "ip_conflict": "⚠ Possible IP conflict or spoofing",
+        "internet_down": "Internet connection lost",
+        "internet_up": "Internet connection restored",
         "device_offline": "Device went offline",
         "device_online": "Device back online",
     }
-    urgencies = {"new_port": "critical", "mac_change": "critical",
+    urgencies = {"new_port": "critical", "mac_change": "critical", "ip_conflict": "critical",
+                 "internet_down": "critical", "internet_up": "low",
                  "device_offline": "normal", "device_online": "low"}
     for e in others:
         notify(titles.get(e["type"], "Network change"),

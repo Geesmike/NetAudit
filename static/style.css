@@ -307,6 +307,8 @@ details.cmd > summary:hover { background: var(--sel); }
 .hist-list { margin-top: 14px; }
 .hist-row { display: flex; align-items: baseline; gap: 16px; padding: 6px 0; border-top: 1px solid var(--line); flex-wrap: wrap; font-size: 13px; }
 .hist-row .when { margin-left: auto; color: var(--dim); }
+.port-probe { margin: 4px 0 0; font-size: 12px; color: var(--cyan); overflow-wrap: anywhere; }
+.tool-out { margin: 14px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .diff-out { margin-top: 14px; }
 .diff-out h3 { margin: 0 0 8px; color: var(--bright); }
 .diff-block { padding: 6px 0; border-top: 1px solid var(--line); }

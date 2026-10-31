@@ -23,6 +23,8 @@ DEFAULTS = {
     "port_refresh_hours": 12,   # re-scan a device's ports once they're this old
     "alerts": True,             # desktop notifications on changes
     "forget_randomized_days": 3,  # drop offline randomized-MAC ghosts after N days (0 = never)
+    "internet_watch": False,    # check internet each sweep and log outages (external calls)
+    "speedtest_hours": 0,       # automatic speed test every N hours (0 = off; external calls)
 }
 
 # Clamp ranges so the engine stays sane whatever is posted.
@@ -30,6 +32,7 @@ _LIMITS = {
     "interval": (30, 3600),
     "port_refresh_hours": (1, 24 * 14),
     "forget_randomized_days": (0, 365),
+    "speedtest_hours": (0, 24 * 7),
 }
 
 _LOCK = threading.Lock()

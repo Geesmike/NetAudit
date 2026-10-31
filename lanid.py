@@ -1,7 +1,7 @@
 """
 LAN device identification for NetAudit: friendly names, models and services.
 
-Two link-local protocols, stdlib only, nothing leaves the LAN:
+Four link-local protocols, stdlib only, nothing leaves the LAN:
 
   * mDNS / DNS-SD (port 5353). Queries are sent *unicast to each known
     device* (RFC 6762 §5.5) as well as to 224.0.0.251. Host firewalls such as
@@ -12,6 +12,10 @@ Two link-local protocols, stdlib only, nothing leaves the LAN:
   * SSDP / UPnP (port 1900). M-SEARCH sent the same two ways, then each
     responder's device-description XML is fetched — only from the
     responder's own private IP — for friendlyName / manufacturer / modelName.
+  * NetBIOS (UDP 137). An NBSTAT node-status query sent directly to each
+    device returns its computer name and workgroup (Windows, Samba, NAS).
+  * WS-Discovery (UDP 3702). A Probe sent the same two ways as mDNS/SSDP
+    reveals printers, scanners, Windows PCs and ONVIF cameras by device type.
 
 Everything is best-effort: any failure yields an empty result, never raises.
 """
@@ -25,10 +29,13 @@ import socket
 import struct
 import threading
 import time
+import uuid
 from urllib.parse import urlparse
 
 MDNS_ADDR = ("224.0.0.251", 5353)
 SSDP_ADDR = ("239.255.255.250", 1900)
+WSD_ADDR = ("239.255.255.250", 3702)
+NETBIOS_PORT = 137
 
 T_A, T_PTR, T_TXT, T_SRV = 1, 12, 16, 33
 
@@ -56,6 +63,9 @@ SERVICE_LABELS = {
     "_afpovertcp._tcp": "File sharing (AFP)", "_workstation._tcp": "Workstation",
     "_ssh._tcp": "SSH", "_sftp-ssh._tcp": "SFTP", "_http._tcp": "Web interface",
     "_matter._tcp": "Matter", "_meshcop._udp": "Thread border router",
+    "_netbios": "NetBIOS", "_wsd": "WS-Discovery", "_wsd-print": "Printer (WSD)",
+    "_wsd-scan": "Scanner (WSD)", "_wsd-computer": "Windows PC (WSD)",
+    "_onvif": "IP camera (ONVIF)",
 }
 
 
@@ -395,37 +405,184 @@ def ssdp_scan(ips: list[str], timeout: float = 2.5) -> dict[str, dict]:
 
 
 # ---------------------------------------------------------------------------
+# NetBIOS node status
+# ---------------------------------------------------------------------------
+
+def build_nbstat_query(txid: int = 0x4e41) -> bytes:
+    """NBSTAT query for the wildcard name "*" (RFC 1002 §4.2.17)."""
+    encoded = b"CK" + b"AA" * 15   # first-level encoding of "*" + 15 NULs
+    return (struct.pack("!HHHHHH", txid, 0, 1, 0, 0, 0)
+            + bytes([len(encoded)]) + encoded + b"\x00"
+            + struct.pack("!HH", 0x21, 1))
+
+
+def parse_nbstat(buf: bytes) -> dict | None:
+    """Pull {"name", "workgroup"} out of an NBSTAT response, or None if malformed."""
+    try:
+        _, off = _read_name(buf, 12)
+        off += 10   # type, class, ttl, rdlength
+        count = buf[off]
+        off += 1
+        name = workgroup = None
+        for i in range(count):
+            raw = buf[off + i * 18:off + i * 18 + 18]
+            if len(raw) < 18:
+                break
+            label = raw[:15].decode("ascii", "replace").strip(" \x00")
+            suffix, flags = raw[15], struct.unpack("!H", raw[16:18])[0]
+            if suffix != 0 or not label:
+                continue
+            if flags & 0x8000:
+                workgroup = workgroup or label
+            else:
+                name = name or label
+    except (ValueError, IndexError, struct.error):
+        return None
+    return {"name": name, "workgroup": workgroup} if name or workgroup else None
+
+
+def netbios_scan(ips: list[str], timeout: float = 2.5) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return {}
+    try:
+        sock.bind(("", 0))
+        sock.settimeout(0.25)
+        query = build_nbstat_query()
+        for ip in ips:
+            if _is_private_ip(ip):
+                try:
+                    sock.sendto(query, (ip, NETBIOS_PORT))
+                except OSError:
+                    continue
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, (src, _port) = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            if _is_private_ip(src):
+                info = parse_nbstat(data)
+                if info:
+                    out[src] = info
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# WS-Discovery
+# ---------------------------------------------------------------------------
+
+# Device-type names in a ProbeMatch -> the service tag we surface.
+WSD_TYPES = {
+    "printdevicetype": "_wsd-print", "printdevice": "_wsd-print",
+    "printerservicetype": "_wsd-print", "scandevicetype": "_wsd-scan",
+    "scannerservicetype": "_wsd-scan", "computer": "_wsd-computer",
+    "networkvideotransmitter": "_onvif",
+}
+
+
+def build_wsd_probe() -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+        'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery">'
+        "<e:Header><w:MessageID>urn:uuid:" + str(uuid.uuid4()) + "</w:MessageID>"
+        "<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>"
+        "<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>"
+        "</e:Header><e:Body><d:Probe/></e:Body></e:Envelope>"
+    ).encode()
+
+
+def parse_wsd_match(data: bytes) -> list[str]:
+    """Service tags for the device types named in a ProbeMatch ([] if it isn't one)."""
+    text = data.decode("utf-8", "replace")
+    if "ProbeMatch" not in text:
+        return []
+    tags = {"_wsd"}
+    for block in re.findall(r"<(?:\w+:)?Types[^>]*>([^<]*)<", text):
+        for item in block.split():
+            tag = WSD_TYPES.get(item.rsplit(":", 1)[-1].lower())
+            if tag:
+                tags.add(tag)
+    return sorted(tags)
+
+
+def wsd_scan(ips: list[str], timeout: float = 2.5) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        return {}
+    try:
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        sock.bind(("", 0))
+        sock.settimeout(0.25)
+        probe = build_wsd_probe()
+        sock.sendto(probe, WSD_ADDR)
+        for ip in ips:
+            if _is_private_ip(ip):
+                try:
+                    sock.sendto(probe, (ip, WSD_ADDR[1]))
+                except OSError:
+                    continue
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, (src, _port) = sock.recvfrom(9000)
+            except socket.timeout:
+                continue
+            if _is_private_ip(src):
+                tags = parse_wsd_match(data)
+                if tags:
+                    out[src] = sorted(set(out.get(src, [])) | set(tags))
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return out
+
+
+# ---------------------------------------------------------------------------
 
 def identify(ips: list[str], timeout: float = 3.0) -> dict[str, dict]:
     """
-    Run mDNS + SSDP in parallel. Returns
-    {ip: {"hostname", "name", "model", "manufacturer", "services": [...]}}
-    for every IP that answered either protocol.
+    Run mDNS, SSDP, NetBIOS and WS-Discovery in parallel. Returns
+    {ip: {"hostname", "name", "model", "manufacturer", "workgroup",
+    "services": [...]}} for every IP that answered any of them.
     """
     res: dict[str, dict] = {}
     mdns: dict = {}
     ssdp: dict = {}
+    netbios: dict = {}
+    wsd: dict = {}
 
-    def run_mdns():
-        mdns.update(mdns_scan(ips, timeout))
+    jobs = ((mdns, mdns_scan), (ssdp, ssdp_scan), (netbios, netbios_scan), (wsd, wsd_scan))
 
-    def run_ssdp():
-        ssdp.update(ssdp_scan(ips, timeout))
+    def run(into, fn):
+        into.update(fn(ips, timeout))
 
-    ts = [threading.Thread(target=run_mdns, daemon=True),
-          threading.Thread(target=run_ssdp, daemon=True)]
+    ts = [threading.Thread(target=run, args=job, daemon=True) for job in jobs]
     for t in ts:
         t.start()
     for t in ts:
         t.join(timeout + 6)
 
-    for ip in set(mdns) | set(ssdp):
-        m, s = mdns.get(ip, {}), ssdp.get(ip, {})
+    for ip in set(mdns) | set(ssdp) | set(netbios) | set(wsd):
+        m, s, n = mdns.get(ip, {}), ssdp.get(ip, {}), netbios.get(ip, {})
         res[ip] = {
-            "hostname": m.get("hostname"),
+            "hostname": m.get("hostname") or n.get("name"),
             "name": m.get("name") or s.get("name"),
             "model": m.get("model") or s.get("model"),
             "manufacturer": s.get("manufacturer"),
-            "services": m.get("services", []) + (["UPnP"] if ip in ssdp else []),
+            "workgroup": n.get("workgroup"),
+            "services": (m.get("services", []) + (["UPnP"] if ip in ssdp else [])
+                         + (["_netbios"] if ip in netbios else []) + wsd.get(ip, [])),
         }
     return res
