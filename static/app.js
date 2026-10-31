@@ -737,6 +737,7 @@ document.addEventListener("keydown", (e) => {
       break;
     case "s": sweepNow(); break;
     case "t": $("#st-run").click(); break;
+    case "b": $("#bt-scan").click(); break;
     case "?": toggleHelp(true); break;
     default:
       if (/^[1-5]$/.test(e.key)) setFilter(filters[+e.key - 1]);
@@ -1055,8 +1056,6 @@ function fillSettings(d) {
   selectValue("#set-forget", s.forget_randomized_days);
   $("#set-internet").checked = s.internet_watch;
   selectValue("#set-speed", s.speedtest_hours);
-  $("#set-bt").checked = s.bluetooth_watch;
-  selectValue("#set-bt-rssi", s.bluetooth_min_rssi);
 }
 
 $("#set-form").addEventListener("submit", (e) => {
@@ -1072,8 +1071,6 @@ $("#set-form").addEventListener("submit", (e) => {
     forget_randomized_days: $("#set-forget").value,
     internet_watch: $("#set-internet").checked,
     speedtest_hours: $("#set-speed").value,
-    bluetooth_watch: $("#set-bt").checked,
-    bluetooth_min_rssi: $("#set-bt-rssi").value,
   }).then((d) => {
     if (d.error) { $("#set-msg").textContent = "[ERR] " + d.error; return; }
     fillSettings(d);
@@ -1151,36 +1148,107 @@ $("#tool-dns-form").addEventListener("submit", (e) => {
 
 /* ---------------------- bluetooth ---------------------- */
 
+let btData = null, btFilter = "all", btManual = false;
+
+// -100 dBm (barely there) to -40 dBm (right beside the laptop) as a text bar.
+function signalBar(rssi, width = 10) {
+  const n = Math.max(0, Math.min(width, Math.round((rssi + 100) / 6)));
+  return "█".repeat(n) + "░".repeat(width - n);
+}
+
+function btVisible(d) {
+  return (d.devices || []).filter((x) =>
+    btFilter === "all" || (btFilter === "now" && x.heard_now)
+    || (btFilter === "stranger" && !x.wifi_mac && !x.mine) || (btFilter === "new" && x.is_new));
+}
+
+function btRowHtml(x, minRssi) {
+  const close = x.heard_now && x.rssi >= minRssi;
+  const st = x.heard_now ? `<span class="st up">● here</span>` : `<span class="st away">○ gone</span>`;
+  const kind = [x.vendor, x.mine && "yours", x.wifi_mac && `on wifi as ${x.wifi_mac}`].filter(Boolean).join(" · ");
+  return `<div class="bt-row ${x.heard_now ? "" : "off"}">
+    ${st}
+    <span class="nm"><span class="n">${escapeHtml(x.name || "unnamed device")}</span>${x.is_new ? '<span class="new">[new]</span>' : ""}<span class="k">${escapeHtml(kind)}</span></span>
+    <span class="bt-signal ${close ? "close" : ""}" title="${escapeHtml(x.rssi)} dBm${close ? ", counts as close" : ""}">${signalBar(x.rssi)} <span class="d">${escapeHtml(x.rssi)}</span></span>
+    <span class="c-addr d">${escapeHtml(x.address)}</span>
+    <span class="c-seen d" title="${escapeHtml(fmtTime(x.last_seen))}">${agoSpan(x.last_seen)}</span>
+  </div>`;
+}
+
 function renderBluetooth(d) {
-  const bits = [];
-  if (d.last_error || d.error) bits.push(`[ERR] ${d.error || d.last_error}`);
-  if (d.last_scan) bits.push(`last listened ${fmtTime(d.last_scan)}`);
-  if (d.close_now !== null && d.close_now !== undefined) {
-    bits.push(`${d.close_now} rotating-address device(s) close by` + (d.close_usual === null ? "" : `, usually ${d.close_usual}`));
-  }
-  if (d.learning_until) bits.push(`learning what's normal until ${fmtTime(d.learning_until)}, no alerts yet`);
-  $("#bt-status").textContent = bits.join(" · ") || "not scanned yet.";
-  $("#bt-list").innerHTML = (d.devices || []).map((x) => {
-    const tags = [x.vendor, x.mine && "paired", x.wifi_mac && `on wifi as ${x.wifi_mac}`].filter(Boolean).join(" · ");
-    const when = x.heard_now ? `${x.rssi} dBm` : `last heard ${fmtTime(x.last_seen)}`;
-    return `<div class="line"><span class="ts" title="${escapeHtml(fmtTime(x.last_seen))}">${clock(x.last_seen)}</span>
-      <span class="sym ${x.heard_now ? "up" : ""}">[${x.heard_now ? "●" : "·"}]</span>
-      <span class="msg"><b>${escapeHtml(x.name || x.address)}</b> <span class="d">${escapeHtml(x.address)} · ${escapeHtml(when)}${tags ? " · " + escapeHtml(tags) : ""}</span></span></div>`;
-  }).join("");
+  btData = d;
+  [["#bt-watch", d.watch], ["#bt-constant", d.constant]].forEach(([sel, v]) => { $(sel).checked = !!v; });
+  $("#bt-constant").disabled = !d.watch;
+  if (document.activeElement !== $("#bt-rssi")) selectValue("#bt-rssi", d.min_rssi);
+
+  const listening = d.watch && (d.constant || d.live);
+  const label = d.scanning ? "listening…" : !d.watch ? "off" : d.constant ? "constant"
+    : d.live ? "each sweep" : "paused";
+  $("#bt-state").textContent = label;
+  $("#bt-state").className = "bt-state " + (d.scanning || listening ? "up" : "dim");
+  $("#bt-heard").textContent = (d.devices || []).filter((x) => x.heard_now).length;
+  $("#bt-close").textContent = d.close_now ?? "–";
+  const busy = d.close_usual !== null && d.close_usual !== undefined && d.close_now - d.close_usual >= 2;
+  $("#bt-close").classList.toggle("warn", busy);
+  $("#bt-usual").textContent = d.close_usual === null || d.close_usual === undefined ? "" : `usually ${d.close_usual}`;
+  $("#bt-when").innerHTML = d.last_scan ? agoSpan(d.last_scan) : "never";
+  $("#bt-scan").disabled = !!(btManual || d.constant || d.scanning);
+
+  const msg = [];
+  if (d.error || d.last_error) msg.push(`[ERR] ${d.error || d.last_error}`);
+  if (d.watch && !d.constant && !d.live) msg.push("Paused: background watching is off in config. Turn on constantly to listen anyway.");
+  if (d.learning_until) msg.push(`Learning what's normal until ${fmtTime(d.learning_until)}, so no alerts yet.`);
+  if (!btManual) $("#bt-status").textContent = msg.join(" ");
+
+  const rows = btVisible(d);
+  $("#bt-list").innerHTML = rows.map((x) => btRowHtml(x, d.min_rssi)).join("");
+  $("#bt-empty").classList.toggle("hidden", rows.length > 0);
+  $("#bt-empty").textContent = (d.devices || []).length ? "nothing like that right now."
+    : "nothing heard yet. Press listen now, or turn on background listening.";
 }
 
 function loadBluetooth() {
-  fetch("/api/bluetooth").then((r) => r.json()).then(renderBluetooth).catch(() => {});
+  return fetch("/api/bluetooth").then((r) => r.json()).then(renderBluetooth).catch(() => {});
 }
 
-$("#bt-tool").addEventListener("toggle", () => { if ($("#bt-tool").open) loadBluetooth(); });
+function saveBluetooth(changes) {
+  post("/api/settings", changes).then((d) => {
+    if (d.error) $("#bt-status").textContent = "[ERR] " + d.error;
+    return loadBluetooth();
+  }).catch(() => { $("#bt-status").textContent = "[ERR] couldn't save that"; });
+}
+
+$("#bt-watch").addEventListener("change", (e) => saveBluetooth({ bluetooth_watch: e.target.checked }));
+$("#bt-constant").addEventListener("change", (e) => saveBluetooth({ bluetooth_constant: e.target.checked }));
+$("#bt-rssi").addEventListener("change", (e) => saveBluetooth({ bluetooth_min_rssi: e.target.value }));
+
+$("#bt-filters").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-f]");
+  if (!b) return;
+  btFilter = b.dataset.f;
+  $("#bt-filters").querySelectorAll("button").forEach((x) => {
+    x.classList.toggle("on", x === b);
+    x.setAttribute("aria-pressed", x === b);
+  });
+  if (btData) renderBluetooth(btData);
+});
+
 $("#bt-scan").addEventListener("click", () => {
+  if ($("#bt-scan").disabled) return;
+  btManual = true;
   $("#bt-scan").disabled = true;
   $("#bt-status").textContent = "listening for 12 seconds…";
-  post("/api/bluetooth/scan").then(renderBluetooth)
-    .catch(() => { $("#bt-status").textContent = "[ERR] request failed"; })
-    .finally(() => { $("#bt-scan").disabled = false; });
+  post("/api/bluetooth/scan")
+    .catch(() => null)
+    .then((d) => {
+      btManual = false;
+      if (d) renderBluetooth(d);
+      return loadBluetooth().then(() => { if (d && d.error) $("#bt-status").textContent = "[ERR] " + d.error; });
+    });
 });
+
+setInterval(() => { if (!document.hidden) loadBluetooth(); }, 4000);
+loadBluetooth();
 
 /* ---------------------- boot ---------------------- */
 

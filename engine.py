@@ -8,7 +8,9 @@ dashboard never shows stale data:
     1. discovery    nmap ping sweep + fresh ARP entries (scanner.discover_detailed)
     2. identify     mDNS / UPnP names, models, services (lanid.identify)
     2b. bluetooth   opt-in: listen for nearby devices that may not be on Wi-Fi
-                    (bluetooth.py), and name Wi-Fi devices from their Bluetooth radio
+                    (bluetooth.py), and name Wi-Fi devices from their Bluetooth radio.
+                    With `bluetooth_constant`, its own loop listens non-stop
+                    instead, even when sweeps are turned off.
     3. merge        presence store: online/offline with a 2-sweep grace,
                     sessions, IP/MAC changes, new-device events (monitor.merge_sweep)
     4. tidy         drop long-gone randomized-MAC ghosts and orphan port records
@@ -39,6 +41,8 @@ import speedtest
 
 # Don't retry a device whose background port scan just failed for this long.
 PORT_RETRY_SECS = 3600
+# Wait this long after a failed Bluetooth scan, e.g. with the adapter turned off.
+BT_RETRY_SECS = 15
 
 
 def ingest(found: list[dict], target: str, *, authoritative: bool,
@@ -91,12 +95,15 @@ class LiveEngine:
         self.checks = 0
         self._port_attempts: dict[str, float] = {}
         self._speed_attempt = 0.0
+        self._bt_thread: threading.Thread | None = None
+        self._bt_stop = threading.Event()
 
     # -- lifecycle ---------------------------------------------------------
 
     def apply_settings(self) -> None:
         """Start, stop or restart to match the saved settings."""
         s = settings.load()
+        self.sync_bluetooth(s)
         if s["live"]:
             self.stop()
             self.start()
@@ -133,6 +140,41 @@ class LiveEngine:
             threading.Thread(target=self.sweep_once, daemon=True).start()
         return {"ok": True}
 
+    # -- constant Bluetooth listening ---------------------------------------
+
+    def sync_bluetooth(self, s: dict) -> None:
+        """Start or stop the constant-listening loop to match the settings."""
+        want = s["bluetooth_watch"] and s["bluetooth_constant"]
+        with self.lock:
+            alive = (self._bt_thread is not None and self._bt_thread.is_alive()
+                     and not self._bt_stop.is_set())
+            if want and not alive:
+                # Its own event, so a loop finishing its last scan can't be revived.
+                self._bt_stop = threading.Event()
+                self._bt_thread = threading.Thread(target=self._bluetooth_loop,
+                                                   args=(self._bt_stop,), daemon=True)
+                self._bt_thread.start()
+            elif not want:
+                self._bt_stop.set()
+
+    def _bluetooth_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                s = settings.load()
+                macs = [e["mac"] for e in monitor.load_known().get("devices", {}).values()
+                        if e.get("mac")]
+                ok = not self._bluetooth_scan(s, macs, bluetooth.CONSTANT_SECS)
+            except Exception:  # noqa: BLE001 - keep the loop alive
+                ok = False
+            stop.wait(0.5 if ok else BT_RETRY_SECS)
+
+    def _bluetooth_scan(self, s: dict, macs: list[str], seconds: int = bluetooth.SCAN_SECS) -> str | None:
+        """One scan, with its alerts. Returns any error."""
+        res = bluetooth.watch(macs, s["bluetooth_min_rssi"], seconds)
+        if res["events"] and s["alerts"]:
+            monitor.notify_events(res["events"])
+        return res["error"]
+
     # -- the loop ----------------------------------------------------------
 
     def _loop(self, stop: threading.Event):
@@ -162,11 +204,9 @@ class LiveEngine:
             found = scanner.discover_detailed(target)
             self.phase = "identifying devices"
             ident = lanid.identify([d["ip"] for d in found if d.get("ip")])
-            if s["bluetooth_watch"]:
+            if s["bluetooth_watch"] and not s["bluetooth_constant"]:
                 self.phase = "listening for Bluetooth devices"
-                bt = bluetooth.watch([d["mac"] for d in found if d.get("mac")], s["bluetooth_min_rssi"])
-                if bt["events"] and s["alerts"]:
-                    monitor.notify_events(bt["events"])
+                self._bluetooth_scan(s, [d["mac"] for d in found if d.get("mac")])
             bluetooth.link_wifi(found, ident)
             ingest(found, target, authoritative=True, ident=ident, alerts=s["alerts"])
             devices.prune_ghosts(s["forget_randomized_days"])

@@ -309,6 +309,31 @@ details.cmd > summary:hover { background: var(--sel); }
 .hist-row .when { margin-left: auto; color: var(--dim); }
 .port-probe { margin: 4px 0 0; font-size: 12px; color: var(--cyan); overflow-wrap: anywhere; }
 .tool-out { margin: 14px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bt-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-bottom: 14px; }
+.bt-tools button { margin-left: auto; }
+.bt-tools .check:has(input:disabled) { color: var(--dim); cursor: default; }
+.bt-state { font-weight: 700; }
+.bt-state.up { color: var(--green); }
+.bt .fig.warn { color: var(--amber); }
+.bt .filters { margin-bottom: 10px; }
+.bt-row {
+  display: grid; align-items: center; gap: 0 14px; padding: 5px 0; font-size: 13px;
+  grid-template-columns: 7ch minmax(0, 1fr) 15ch 18ch 12ch;
+}
+.bt-head { color: var(--dim); font-size: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.bt-row.off .n { color: var(--dim); }
+.bt-row .nm { display: flex; flex-wrap: wrap; gap: 0 8px; min-width: 0; overflow-wrap: anywhere; }
+.bt-row .new { color: var(--magenta); }
+.bt-row .k, .bt-row .d { color: var(--dim); }
+.bt-signal { color: var(--dim); white-space: nowrap; }
+.bt-signal.close { color: var(--cyan); }
+.bt-signal .d { font-size: 12px; }
+#bt-list:empty { display: none; }
+@media (max-width: 760px) {
+  .bt-row { grid-template-columns: 7ch minmax(0, 1fr) 15ch; }
+  .bt-row .c-addr, .bt-row .c-seen { display: none; }
+  .bt-tools button { margin-left: 0; }
+}
 .diff-out { margin-top: 14px; }
 .diff-out h3 { margin: 0 0 8px; color: var(--bright); }
 .diff-block { padding: 6px 0; border-top: 1px solid var(--line); }
@@ -405,7 +430,7 @@ details.cmd > summary:hover { background: var(--sel); }
 
 @media print {
   body { background: #fff; color: #000; padding: 0; }
-  .topbar, .statusline, .hero, .hosts, .split, .speed, #settings-tool,
+  .topbar, .statusline, .hero, .hosts, .split, .speed, .bt, #settings-tool,
   details.cmd > summary, #scan-form, .scope-note, .cmd-body > p.dim, .toolbar, .scan-status { display: none !important; }
   .cmds, details.cmd { border: 0; }
   .host { border-color: #999; }

@@ -179,24 +179,28 @@ outside your network.
 
 ## Bluetooth watch
 
-Turn on **listen for nearby bluetooth devices** under **netaudit config**, or use
-**listen now** under **netaudit bluetooth**. No sudo is needed, and it only
-listens: it never pairs with or connects to anything, and nothing leaves your
-computer. It stays quiet for the first hour while it learns what's normal.
+The **bluetooth** panel on the dashboard shows what's nearby, with live signal
+bars and filters for devices heard now, devices not on your Wi-Fi, and new ones.
+Press **listen now** for a single scan, or turn on **listen in the background**
+to scan for 12 seconds on each sweep. Add **constantly** to listen non-stop,
+which works even with sweeps turned off. No sudo is needed, and it only listens:
+it never pairs with or connects to anything, and nothing leaves your computer. It
+stays quiet for the first hour while it learns what's normal.
 
 - **Stable addresses** (fridges, TVs, headphones, trackers): stored in
   `data/bluetooth.json`, with one alert the first time each is heard with a
   strong signal. Paired devices and devices already on your Wi-Fi don't alert.
 - **Rotating addresses** (most phones): they change every few minutes, so
   they're only counted and never stored. You get an alert when more than usual
-  are close by for two scans in a row.
+  stay close by for over a minute.
 
 **This is a hint that someone may have arrived, not proof.** A phone that isn't
 advertising won't be heard, even when it's in the room. Signal strength is only
 a rough guide to distance, so a neighbour's device can look close. It also can't
-tell you who someone is, and it listens for 12 seconds per sweep, so a short
-visit can be missed. It uses this one laptop's radio, which may slow Wi-Fi a
-little while listening if the two share a chip.
+tell you who someone is. Without **constantly**, it listens for only 12 seconds
+per sweep, so a short visit can be missed. Listening uses this laptop's radio,
+which may slow Wi-Fi if the two share a chip, and constant listening uses more
+battery.
 
 Only use it to look after your own home, and tell people who live with or visit
 you that it's running.

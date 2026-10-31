@@ -136,6 +136,9 @@ overview / events only when `monitor.rev()` moved (every store write calls
   counted, never stored, because a stored one identifies nothing and would only
   log strangers. RSSI exists on a device only while discovery is running, so
   `bluetooth.scan` must read D-Bus before `bluetoothctl` exits.
+- **Bluetooth's alert timing is in seconds, not scans**, because constant mode
+  scans about six times as often: `CROWD_SECS` for how long a crowd must stay and
+  `COUNT_EVERY` for sampling "usual". Counting scans would change both by mode.
 
 ## Working-in-this-session gotchas (environment, not code)
 
@@ -236,7 +239,7 @@ Don't add external calls without flagging it — users expect this to stay local
   for everything, Departure Mono (pixel) only for big names. Hosts render as
   an htop-style table with text presence bars (`█` online, `·` away, `░`
   untracked; needs `presence` from `enrich`). Keyboard: `/ j k ⏎ s t 1-5 ?`,
-  and `c p w` inside the inspector. Messages use `[OK]/[ERR]/[HIGH]` tags.
+  `b` (Bluetooth listen), and `c p w` inside the inspector. Messages use `[OK]/[ERR]/[HIGH]` tags.
 - **Static assets are cache-busted** with `?v=<mtime>` (see `_asset_ver` in
   app.py). After editing `app.js`/`style.css` a normal reload suffices; no
   hard-reload needed.

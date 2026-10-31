@@ -2,11 +2,13 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bluetooth  # noqa: E402
 import devices  # noqa: E402
+import engine  # noqa: E402
 import monitor  # noqa: E402
 import settings  # noqa: E402
 from test_devices import isolate  # noqa: E402
@@ -143,6 +145,34 @@ class TestRotatingDevices(unittest.TestCase):
         self.assertEqual(self.scan(9), [])
         self.assertEqual(self.scan(9), [])
 
+    def test_walking_past_does_not_alert_when_listening_constantly(self):
+        self.settle()
+        for _ in range(4):      # 40 s of back-to-back scans, then gone
+            self.now += 10
+            self.assertEqual(bluetooth.merge_scan(self.store, phones(3), [], -70, self.now), [])
+        self.now += 10
+        self.assertEqual(bluetooth.merge_scan(self.store, phones(1), [], -70, self.now), [])
+        self.assertIsNone(self.store["busy_since"])
+
+    def test_staying_alerts_when_listening_constantly(self):
+        self.settle()
+        events = []
+        for _ in range(8):
+            self.now += 10
+            events += bluetooth.merge_scan(self.store, phones(3), [], -70, self.now)
+        self.assertEqual([e["type"] for e in events], ["bt_crowd"])
+
+    def test_scan_rate_does_not_change_what_is_usual(self):
+        self.settle()
+        before = len(self.store["counts"])
+        for _ in range(9):      # 90 s of back-to-back scans is less than one sample
+            self.now += 10
+            bluetooth.merge_scan(self.store, phones(1), [], -70, self.now)
+        self.assertEqual(len(self.store["counts"]), before)
+        self.now += 20
+        bluetooth.merge_scan(self.store, phones(1), [], -70, self.now)
+        self.assertEqual(len(self.store["counts"]), before + 1)
+
     def test_needs_two_busy_scans_and_alerts_once(self):
         self.settle()
         self.assertEqual(self.scan(3), [])
@@ -214,6 +244,116 @@ class TestTypeFromName(unittest.TestCase):
         self.assertEqual((d["name"], d["type"]), ("Dishwasher", "iot"))
 
 
+class TestSummary(unittest.TestCase):
+    def setUp(self):
+        isolate(tempfile.mkdtemp())
+
+    def save(self, **device):
+        bluetooth.save_store({"seeded_at": T0, "last_scan": LATER + 1000,
+                              "devices": {"a": {"first_seen": LATER, "last_seen": LATER, **device}}})
+
+    def test_recent_device_counts_as_heard_between_scans(self):
+        self.save(last_seen=LATER + 980)
+        self.assertTrue(bluetooth.summary(now=LATER + 1000)["devices"][0]["heard_now"])
+
+    def test_old_device_is_gone(self):
+        self.save()
+        self.assertFalse(bluetooth.summary(now=LATER + 1000)["devices"][0]["heard_now"])
+
+    def test_new_means_after_learning_and_within_a_day(self):
+        self.save()
+        self.assertTrue(bluetooth.summary(now=LATER + 10)["devices"][0]["is_new"])
+        self.assertFalse(bluetooth.summary(now=LATER + 90000)["devices"][0]["is_new"])
+        self.save(first_seen=T0 + 5)
+        self.assertFalse(bluetooth.summary(now=T0 + 10)["devices"][0]["is_new"])
+
+    def test_not_scanning_when_idle(self):
+        self.assertFalse(bluetooth.summary()["scanning"])
+
+
+class TestConstantListening(unittest.TestCase):
+    def setUp(self):
+        isolate(tempfile.mkdtemp())
+        self.engine = engine.LiveEngine(target_resolver=lambda: "192.168.1.0/24")
+        self.scans = threading.Semaphore(0)
+        self.saved = bluetooth.watch
+
+        def watch(macs, rssi, seconds=bluetooth.SCAN_SECS):
+            self.seconds = seconds
+            self.scans.release()
+            return {"error": None, "events": []}
+        bluetooth.watch = watch
+
+    def tearDown(self):
+        self.engine._bt_stop.set()
+        if self.engine._bt_thread:
+            self.engine._bt_thread.join(3)
+        bluetooth.watch = self.saved
+
+    def sync(self, **changes):
+        self.engine.sync_bluetooth(settings.update(changes))
+
+    def test_off_unless_both_settings_are_on(self):
+        self.sync(bluetooth_watch=False, bluetooth_constant=True)
+        self.assertIsNone(self.engine._bt_thread)
+        self.sync(bluetooth_watch=True, bluetooth_constant=False)
+        self.assertIsNone(self.engine._bt_thread)
+
+    def test_keeps_scanning_with_short_scans_until_turned_off(self):
+        self.sync(bluetooth_watch=True, bluetooth_constant=True)
+        self.assertTrue(self.scans.acquire(timeout=3))
+        self.assertTrue(self.scans.acquire(timeout=3))
+        self.assertEqual(self.seconds, bluetooth.CONSTANT_SECS)
+        thread = self.engine._bt_thread
+        self.sync(bluetooth_constant=False)
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+
+    def test_resync_keeps_one_loop(self):
+        self.sync(bluetooth_watch=True, bluetooth_constant=True)
+        thread = self.engine._bt_thread
+        self.sync()
+        self.assertIs(self.engine._bt_thread, thread)
+
+    def test_can_restart_after_stopping(self):
+        self.sync(bluetooth_watch=True, bluetooth_constant=True)
+        first = self.engine._bt_thread
+        self.sync(bluetooth_constant=False)
+        self.sync(bluetooth_constant=True)
+        self.assertIsNot(self.engine._bt_thread, first)
+        self.assertTrue(self.engine._bt_thread.is_alive())
+
+    def test_crash_does_not_end_the_loop(self):
+        def boom(macs, rssi, seconds=0):
+            self.scans.release()
+            raise RuntimeError("x")
+        bluetooth.watch = boom
+        saved, engine.BT_RETRY_SECS = engine.BT_RETRY_SECS, 0.01
+        try:
+            self.sync(bluetooth_watch=True, bluetooth_constant=True)
+            self.assertTrue(self.scans.acquire(timeout=3))
+            self.assertTrue(self.scans.acquire(timeout=3))
+        finally:
+            engine.BT_RETRY_SECS = saved
+
+    def test_sweep_leaves_bluetooth_to_the_constant_loop(self):
+        settings.update({"bluetooth_watch": True, "bluetooth_constant": True, "auto_ports": False})
+        calls = []
+        saved = engine.scanner.discover_detailed, engine.lanid.identify
+        engine.scanner.discover_detailed = lambda t: []
+        engine.lanid.identify = lambda ips: {}
+        self.engine._bluetooth_scan = lambda *a, **k: calls.append(a)
+        try:
+            self.engine.sweep_once()
+            self.assertIsNone(self.engine.last_error)
+            self.assertEqual(calls, [])
+            settings.update({"bluetooth_constant": False})
+            self.engine.sweep_once()
+            self.assertEqual(len(calls), 1)
+        finally:
+            engine.scanner.discover_detailed, engine.lanid.identify = saved
+
+
 class TestWatch(unittest.TestCase):
     def setUp(self):
         isolate(tempfile.mkdtemp())
@@ -249,6 +389,7 @@ class TestWatch(unittest.TestCase):
 
     def test_off_by_default(self):
         self.assertFalse(settings.DEFAULTS["bluetooth_watch"])
+        self.assertFalse(settings.DEFAULTS["bluetooth_constant"])
 
     def test_rssi_setting_is_clamped(self):
         self.assertEqual(settings.update({"bluetooth_min_rssi": -500})["bluetooth_min_rssi"], -100)

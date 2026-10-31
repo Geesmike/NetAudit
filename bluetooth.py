@@ -4,7 +4,8 @@ may not be on the Wi-Fi at all.
 
 Each scan asks BlueZ to listen for a few seconds (`bluetoothctl scan on`) and
 reads what it heard over D-Bus (`busctl`). No root is needed, and nothing is
-ever paired with or connected to. Off by default (`bluetooth_watch`).
+ever paired with or connected to. Off by default (`bluetooth_watch`). It scans
+once per sweep, or back to back with `bluetooth_constant` (see engine.py).
 
 Two kinds of device need different handling:
 
@@ -13,7 +14,7 @@ Two kinds of device need different handling:
     it's heard with a strong signal.
   * Rotating addresses (most phones) change every few minutes, so a "new" one
     means nothing. They are only counted, never stored, and "bt_crowd" fires
-    when more than usual are close by for two scans in a row.
+    when more than usual stay close by for over a minute.
 
 Signal strength is only a rough guide to distance, so a neighbour's device can
 look close and a phone that isn't advertising isn't heard at all. Treat alerts
@@ -36,13 +37,16 @@ import oui
 DATA_DIR = monitor.DATA_DIR
 STORE_FILE = os.path.join(DATA_DIR, "bluetooth.json")
 SCAN_SECS = 12
+CONSTANT_SECS = 10          # length of each scan when listening constantly
+HEARD_SECS = 45             # "heard now" grace, as a device can miss a scan or two
 LEARN_SECS = 3600           # stay silent this long after the first scan: neighbours' devices get learned
 KEEP_SECS = 30 * 86400      # forget a device not heard for this long
 MAX_DEVICES = 500
-CROWD_WINDOW = 200          # recent scans that define "usual"
-CROWD_MIN_SCANS = 5         # too few scans can't define "usual"
+CROWD_WINDOW = 200          # recent samples that define "usual"
+CROWD_MIN_SCANS = 5         # too few samples can't define "usual"
+COUNT_EVERY = 100           # seconds between samples, so scan rate doesn't change "usual"
 CROWD_MARGIN = 2            # this many extra phones above usual counts as a crowd
-CROWD_SCANS = 2             # ...for this many scans in a row
+CROWD_SECS = 60             # ...staying this long, so someone walking past doesn't alert
 LINK_DISTANCE = 16          # a device's Bluetooth and Wi-Fi addresses sit this close at most
 
 # Bluetooth SIG company identifiers from advertisements.
@@ -181,7 +185,6 @@ def save_store(store: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(store, fh)
     os.replace(tmp, STORE_FILE)
-    monitor.bump()
 
 
 def _event(etype: str, key: str, label: str, vendor: str | None, detail: str, now: float) -> dict:
@@ -217,16 +220,19 @@ def merge_scan(store: dict, heard: list[dict], wifi_macs: list[str], min_rssi: i
     counts = store.setdefault("counts", [])
     usual = statistics.median(counts) if len(counts) >= CROWD_MIN_SCANS else None
     busy = usual is not None and close - usual >= CROWD_MARGIN
-    store["crowd_scans"] = store.get("crowd_scans", 0) + 1 if busy else 0
     if not busy:
-        store["crowd_active"] = False
-    elif store["crowd_scans"] >= CROWD_SCANS and not store.get("crowd_active"):
-        store["crowd_active"] = True
-        if not learning:
-            events.append(_event("bt_crowd", "crowd", "more phones nearby", None,
-                                 f"{close} close by, usually {usual:g}", now))
-    counts.append(close)
-    del counts[:-CROWD_WINDOW]
+        store.update(busy_since=None, crowd_active=False)
+    else:
+        store["busy_since"] = store.get("busy_since") or now
+        if now - store["busy_since"] >= CROWD_SECS and not store.get("crowd_active"):
+            store["crowd_active"] = True
+            if not learning:
+                events.append(_event("bt_crowd", "crowd", "more phones nearby", None,
+                                     f"{close} close by, usually {usual:g}", now))
+    if now - store.get("last_count", 0) >= COUNT_EVERY:
+        counts.append(close)
+        store["last_count"] = now
+        del counts[:-CROWD_WINDOW]
 
     keep = sorted((a for a, e in devices.items() if e.get("last_seen", 0) >= now - KEEP_SECS),
                   key=lambda a: devices[a]["last_seen"], reverse=True)[:MAX_DEVICES]
@@ -263,9 +269,13 @@ def summary(now: float | None = None) -> dict:
     store = load_store()
     last = store.get("last_scan")
     seeded = store.get("seeded_at")
-    devs = [{"address": a, **e, "heard_now": e.get("last_seen") == last}
+    devs = [{"address": a, **e,
+             "heard_now": e.get("last_seen") == last or now - e.get("last_seen", 0) < HEARD_SECS,
+             "is_new": bool(seeded and e.get("first_seen", 0) - seeded >= LEARN_SECS
+                            and now - e.get("first_seen", 0) < 86400)}
             for a, e in store.get("devices", {}).items()]
     devs.sort(key=lambda d: (not d["heard_now"], -(d.get("rssi") or -999)))
     return {"last_scan": last, "last_error": store.get("last_error"), "devices": devs,
+            "scanning": _LOCK.locked(),
             "close_now": store.get("close_now"), "close_usual": store.get("close_usual"),
             "learning_until": seeded + LEARN_SECS if seeded and now - seeded < LEARN_SECS else None}

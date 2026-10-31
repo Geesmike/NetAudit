@@ -499,9 +499,15 @@ def api_router():
 # Bluetooth presence watch
 # ---------------------------------------------------------------------------
 
+def _bluetooth_state() -> dict:
+    s = settings.load()
+    return {**bluetooth.summary(), "watch": s["bluetooth_watch"], "live": s["live"],
+            "constant": s["bluetooth_constant"], "min_rssi": s["bluetooth_min_rssi"]}
+
+
 @app.route("/api/bluetooth")
 def api_bluetooth():
-    return jsonify(bluetooth.summary())
+    return jsonify(_bluetooth_state())
 
 
 @app.route("/api/bluetooth/scan", methods=["POST"])
@@ -510,7 +516,7 @@ def api_bluetooth_scan():
     res = bluetooth.watch(macs, settings.load()["bluetooth_min_rssi"])
     if res["events"] and settings.load()["alerts"]:
         monitor.notify_events(res["events"])
-    return jsonify({**bluetooth.summary(), "error": res["error"]}), (400 if res["error"] else 200)
+    return jsonify({**_bluetooth_state(), "error": res["error"]}), (400 if res["error"] else 200)
 
 
 # ---------------------------------------------------------------------------

@@ -115,6 +115,42 @@
     <p class="dim status-msg" id="st-status" role="status"></p>
   </section>
 
+  <!-- Bluetooth -->
+  <section class="pane bt" id="bluetooth" aria-labelledby="bt-title">
+    <h2 class="pane-title" id="bt-title">bluetooth</h2>
+    <div class="bt-tools">
+      <label class="check"><input type="checkbox" id="bt-watch"> listen in the background</label>
+      <label class="check"><input type="checkbox" id="bt-constant"> constantly <span class="dim">(instead of 12 s per sweep)</span></label>
+      <label class="sort">close means
+        <select id="bt-rssi" aria-label="Signal that counts as close">
+          <option value="-60">same room (-60 dBm)</option>
+          <option value="-70">a room or two (-70 dBm)</option>
+          <option value="-80">maybe next door (-80 dBm)</option>
+        </select>
+      </label>
+      <button type="button" id="bt-scan"><kbd>b</kbd> listen now</button>
+    </div>
+    <div class="speed-row">
+      <p><span class="k">state</span> <span class="bt-state" id="bt-state">–</span></p>
+      <p><span class="k">devices heard</span> <span class="fig" id="bt-heard">–</span></p>
+      <p><span class="k">phones close</span> <span class="fig" id="bt-close">–</span> <span class="u" id="bt-usual"></span></p>
+      <p><span class="k">last listened</span> <span class="u" id="bt-when">never</span></p>
+    </div>
+    <p class="dim status-msg" id="bt-status" role="status"></p>
+    <div class="filters" id="bt-filters" role="group" aria-label="Show">
+      <button type="button" class="on" data-f="all" aria-pressed="true">all</button>
+      <button type="button" data-f="now" aria-pressed="false">heard now</button>
+      <button type="button" data-f="stranger" aria-pressed="false">not on wifi</button>
+      <button type="button" data-f="new" aria-pressed="false">new</button>
+    </div>
+    <div class="bt-row bt-head" aria-hidden="true">
+      <span>state</span><span>name</span><span>signal</span><span class="c-addr">address</span><span class="c-seen">heard</span>
+    </div>
+    <div id="bt-list"></div>
+    <p class="empty-msg hidden" id="bt-empty"></p>
+    <p class="legend">A hint that someone may have arrived, not proof. Phones aren't always heard, and neighbours' devices can be. Phones with changing addresses are only counted, so they aren't listed.</p>
+  </section>
+
   <!-- Commands -->
   <div class="cmds">
     <details class="cmd" id="net-tools">
@@ -135,16 +171,6 @@
           <button type="submit">trace</button>
         </form>
         <pre class="tool-out hidden" id="tool-out" role="status"></pre>
-      </div>
-    </details>
-
-    <details class="cmd" id="bt-tool">
-      <summary><span class="ps">$</span> netaudit bluetooth <span class="dim"># nearby devices that may not be on wifi</span></summary>
-      <div class="cmd-body">
-        <p class="dim">A hint that someone may have arrived, not proof. Phones aren't always heard, and neighbours' devices can be.</p>
-        <div class="actions"><button type="button" id="bt-scan">listen now <span class="dim">(12 s)</span></button></div>
-        <p class="dim status-msg" id="bt-status" role="status"></p>
-        <div id="bt-list" class="feed log"></div>
       </div>
     </details>
 
@@ -273,14 +299,6 @@
           </div>
           <div class="row">
             <label class="check"><input type="checkbox" id="set-internet"> log internet outages <span class="dim">(each sweep connects to 1.1.1.1 and 8.8.8.8)</span></label>
-            <label class="check"><input type="checkbox" id="set-bt"> listen for nearby bluetooth devices <span class="dim">(12 s each sweep)</span></label>
-            <label>count a bluetooth device as close at
-              <select id="set-bt-rssi">
-                <option value="-60">-60 dBm (very close)</option>
-                <option value="-70">-70 dBm (same room or two)</option>
-                <option value="-80">-80 dBm (could be next door)</option>
-              </select>
-            </label>
             <label>test internet speed automatically
               <select id="set-speed">
                 <option value="0">never</option>
@@ -356,6 +374,7 @@
         <dt><kbd>enter</kbd></dt><dd>inspect the selected host</dd>
         <dt><kbd>s</kbd></dt><dd>scan the network now</dd>
         <dt><kbd>t</kbd></dt><dd>test internet speed</dd>
+        <dt><kbd>b</kbd></dt><dd>listen for bluetooth devices now</dd>
         <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>show all / up / away / new / risky</dd>
         <dt><kbd>c</kbd> <kbd>p</kbd> <kbd>w</kbd></dt><dd>in the inspector: check ports, ping, wake</dd>
         <dt><kbd>esc</kbd></dt><dd>close</dd>

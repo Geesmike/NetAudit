@@ -26,6 +26,7 @@ DEFAULTS = {
     "internet_watch": False,    # check internet each sweep and log outages (external calls)
     "speedtest_hours": 0,       # automatic speed test every N hours (0 = off; external calls)
     "bluetooth_watch": False,   # listen for nearby Bluetooth devices each sweep
+    "bluetooth_constant": False,  # listen non-stop instead of 12 s per sweep
     "bluetooth_min_rssi": -70,  # signal (dBm) at or above which a device counts as close
 }
 
