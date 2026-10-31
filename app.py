@@ -13,7 +13,6 @@ from __future__ import annotations
 import getpass
 import ipaddress
 import os
-import re
 import socket
 import subprocess
 import threading
@@ -44,14 +43,7 @@ def _gateway() -> str | None:
     """Default gateway, cached for 30 s (the dashboard polls every few seconds)."""
     if time.time() - _GW_CACHE["ts"] < 30:
         return _GW_CACHE["gw"]
-    gw = None
-    try:
-        out = subprocess.run(["ip", "route", "show", "default"],
-                             capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"default via (\S+)", out)
-        gw = m.group(1) if m else None
-    except (OSError, subprocess.SubprocessError):
-        pass
+    gw = nettools.default_gateway()
     _GW_CACHE.update(ts=time.time(), gw=gw)
     return gw
 
@@ -496,7 +488,10 @@ def api_router():
     gw = _gateway()
     if not gw:
         return jsonify({"error": "No default gateway found."}), 400
-    return jsonify(nettools.router_check(gw))
+    try:
+        return jsonify(nettools.router_check(gw))
+    except scanner.ScopeError as exc:
+        return jsonify({"error": str(exc)}), 400
 
 
 # ---------------------------------------------------------------------------

@@ -114,6 +114,19 @@ class TestHttpParsing(unittest.TestCase):
         self.assertEqual(info["services"], ["_googlecast._tcp"])
         self.assertEqual(fingerprint.parse_cast_info("not json"), {})
         self.assertEqual(fingerprint.parse_cast_info("[1]"), {})
+        self.assertEqual(fingerprint.parse_cast_info('{"device_info":"x"}'), {})
+        self.assertEqual(fingerprint.parse_cast_info('{"name":5,"device_info":{"model_name":["x"]}}'), {})
+        self.assertEqual(fingerprint.parse_cast_info('{"name":"Den","device_info":"x"}')["name"], "Den")
+
+    def test_slow_body_stops_at_the_deadline(self):
+        class Drip:
+            reads = 0
+
+            def read1(self, n):
+                Drip.reads += 1
+                return b"x"
+        self.assertEqual(fingerprint._read_body(Drip(), 0), b"")
+        self.assertEqual(len(fingerprint._read_body(Drip(), float("inf"), limit=3)), 3)
 
     def test_roku_info(self):
         info = fingerprint.parse_roku_info(
@@ -146,6 +159,13 @@ class TestProbeSelection(unittest.TestCase):
         self.assertEqual(host["ports"][2]["http"], {"title": "t"})
         self.assertNotIn("tls", host["ports"][2])
         self.assertIn("ts", host["probe"])
+
+    def test_a_crashing_probe_never_fails_the_scan(self):
+        def boom(ip, p, tls=False):
+            raise AttributeError("odd device")
+        fingerprint.http_probe = boom
+        fingerprint.probe_hosts([{"ip": "192.168.4.9", "ports": [
+            {"port": 80, "protocol": "tcp", "service": "http"}]}])
 
     def test_portless_hosts_are_skipped(self):
         fingerprint.probe_hosts([{"ip": "192.168.4.9", "ports": []}])
@@ -215,6 +235,8 @@ class TestProbeInEnrich(unittest.TestCase):
         d = devices.enrich({"ip": "192.168.4.5", "mac": "f6:00:00:00:00:01"}, port_rec=rec, labels={})
         self.assertEqual((d["name"], d["model"]), ("Lounge", "Chromecast"))
         self.assertEqual(d["type"], "tv")
+        self.assertEqual(d["vendor"], "Google")   # beats the private-MAC placeholder
+        self.assertTrue(d["randomized"])
         self.assertIn("Google Cast", d["services"])
 
     def test_mdns_identity_outranks_probe(self):

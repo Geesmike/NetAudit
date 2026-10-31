@@ -56,10 +56,12 @@ def ingest(found: list[dict], target: str, *, authoritative: bool,
     return events
 
 
-def speedtest_due(s: dict, now: float | None = None) -> bool:
+def speedtest_due(s: dict, last_attempt: float = 0, now: float | None = None) -> bool:
+    # A failed test isn't saved as the last result, so attempts count too, or a
+    # rate-limited test would be retried every sweep.
     if not s["speedtest_hours"]:
         return False
-    last = (speedtest.load_last() or {}).get("ts") or 0
+    last = max((speedtest.load_last() or {}).get("ts") or 0, last_attempt)
     return (now or time.time()) - last >= s["speedtest_hours"] * 3600
 
 
@@ -85,6 +87,7 @@ class LiveEngine:
         self.last_error = None
         self.checks = 0
         self._port_attempts: dict[str, float] = {}
+        self._speed_attempt = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -169,8 +172,9 @@ class LiveEngine:
                 events = nettools.watch_internet(nettools.check_internet(nettools.default_gateway()))
                 if s["alerts"]:
                     monitor.notify_events(events)
-            if speedtest_due(s):
+            if speedtest_due(s, self._speed_attempt):
                 self.phase = "testing internet speed"
+                self._speed_attempt = time.time()
                 speedtest.run()
         except scanner.ScopeError as exc:
             self.last_error = str(exc)

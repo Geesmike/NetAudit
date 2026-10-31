@@ -67,25 +67,27 @@ def save_device_ports(store: dict) -> None:
     monitor.bump()
 
 
-def port_change_events(key: str, host: dict, old: dict | None, profile: str,
+def port_change_events(key: str, entry: dict, old: dict | None, host: dict, profile: str,
                        now: float | None = None) -> list[dict]:
     """
     "new_port" / "closed_port" events between a device's stored ports and a new
     scan. Only like-for-like scans compare: a quick scan covers fewer ports than
     a standard one, so anything else would report phantom changes. A scan that
-    finds nothing open reports no closures, as the device is likely just asleep.
+    finds nothing open reports no closures, as the device is likely just asleep,
+    and its ports coming back afterwards aren't reported as newly opened.
     """
     if not old or old.get("profile", "standard") != profile:
         return []
-    before = {p["port"] for p in old.get("ports", [])}
+    # An asleep device leaves an empty record: compare with what it last had open.
+    before = {p["port"] for p in old.get("ports", [])} or set(old.get("last_open", []))
     after = {p["port"] for p in host.get("ports", [])}
     events = []
     opened, closed = sorted(after - before), sorted(before - after)
     if opened:
-        events.append(monitor.make_event("new_port", key, host,
+        events.append(monitor.make_event("new_port", key, entry,
                                          "opened " + ", ".join(map(str, opened)), now))
     if closed and after:
-        events.append(monitor.make_event("closed_port", key, host,
+        events.append(monitor.make_event("closed_port", key, entry,
                                          "closed " + ", ".join(map(str, closed)), now))
     return events
 
@@ -93,6 +95,7 @@ def port_change_events(key: str, host: dict, old: dict | None, profile: str,
 def record_host_ports(hosts: list[dict], profile: str = "standard") -> list[dict]:
     """Persist each scanned host's ports into the per-device store and log what changed."""
     events: list[dict] = []
+    known = monitor.load_known().get("devices", {})
     with _PORTS_LOCK:
         store = load_device_ports()
         now = time.time()
@@ -100,8 +103,13 @@ def record_host_ports(hosts: list[dict], profile: str = "standard") -> list[dict
             key = dev_key(h.get("mac"), h.get("ip"))
             if not key:
                 continue
-            events += port_change_events(key, h, store.get(key), profile, now)
-            store[key] = {"ports": h.get("ports", []), "profile": profile,
+            old = store.get(key) or {}
+            # Label from the presence entry, which knows the device's friendly name.
+            events += port_change_events(key, known.get(key) or h, store.get(key),
+                                         h, profile, now)
+            is_open = [p["port"] for p in h.get("ports", [])]
+            last_open = is_open or old.get("last_open") or [p["port"] for p in old.get("ports", [])]
+            store[key] = {"ports": h.get("ports", []), "profile": profile, "last_open": last_open,
                           "severity": h.get("severity", "info"), "ts": now,
                           "probe": h.get("probe")}
         save_device_ports(store)
@@ -361,8 +369,11 @@ def enrich(entry: dict, gateway: str | None = None,
                      "probe": port_rec.get("probe")}
     probe = (scan_host or {}).get("probe") or {}
     port_ints = _port_ints(entry, scan_host)
-    vend = (oui.vendor(mac) or ident.get("manufacturer") or probe.get("manufacturer")
-            or entry.get("vendor"))
+    told = ident.get("manufacturer") or probe.get("manufacturer")
+    # A private MAC's "vendor" is only that label, so what the device says beats it.
+    vend = (told or oui.vendor(mac)) if mac and oui.is_locally_administered(mac) \
+        else (oui.vendor(mac) or told)
+    vend = vend or entry.get("vendor")
     hostname = _clean_hostname(ident.get("hostname")) or _clean_hostname(entry.get("hostname"))
     services = list(dict.fromkeys((ident.get("services") or []) + (probe.get("services") or [])))
     model = ident.get("model") or probe.get("model")

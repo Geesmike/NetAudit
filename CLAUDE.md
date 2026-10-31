@@ -124,7 +124,8 @@ overview / events only when `monitor.rev()` moved (every store write calls
 - **Port-change events only compare like-for-like profiles** (`devices.
   port_change_events`): a quick scan covers fewer ports, so comparing it with a
   standard one invents changes. An all-empty scan reports no closures either,
-  since the device is probably asleep.
+  since the device is probably asleep, and `last_open` in the port record stops
+  its ports counting as "opened" when it wakes.
 - **Traceroute keeps the scope lock**: private single addresses or the fixed
   `internet` preset only, never an arbitrary public host.
 - **The router check must stay read-only**: only IGD `Get*` SOAP actions, only to
@@ -154,7 +155,7 @@ vendors) · `device_labels.json` · `device_ports.json` · `settings.json`
 · `internet_log.json` (outages, newest 200)
 · `netaudit.pid` + `netaudit.log`.
 
-`device_ports.json` is the per-device port store (`{key: {ports, severity, ts}}`),
+`device_ports.json` is the per-device port store (`{key: {ports, severity, ts, profile, last_open, probe}}`),
 written by BOTH the full network scan and on-demand single-device scans
 (`/api/device/<key>/scan`). Device cards/detail read ports from it (falling back
 to the latest full scan), so scanning one device never wipes the others' ports.

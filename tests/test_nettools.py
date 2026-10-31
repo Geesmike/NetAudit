@@ -84,6 +84,28 @@ class TestPortChanges(unittest.TestCase):
         self.record([22, 80])
         self.assertEqual(self.record([]), [])
 
+    def test_waking_device_is_not_a_new_port(self):
+        self.record([22, 80])
+        self.assertEqual(self.record([]), [])       # asleep
+        self.assertEqual(self.record([]), [])       # still asleep
+        self.assertEqual(self.record([22, 80]), [])  # back, nothing changed
+        self.assertEqual([e["detail"] for e in self.record([22, 80, 443])], ["opened 443"])
+
+    def test_really_new_port_after_sleep_is_reported(self):
+        self.record([22])
+        self.record([])
+        self.assertEqual([e["detail"] for e in self.record([22, 3389])], ["opened 3389"])
+
+    def test_port_on_a_portless_device_is_reported(self):
+        self.record([])
+        self.assertEqual([e["detail"] for e in self.record([3389])], ["opened 3389"])
+
+    def test_event_uses_the_devices_friendly_name(self):
+        sweep([A], ident={A["ip"]: {"name": "Lounge TV"}})
+        self.host = {"ip": A["ip"], "mac": A["mac"], "vendor": "Acme"}
+        self.record([22])
+        self.assertIn("Lounge TV", self.record([22, 80])[0]["label"])
+
     def test_records_from_before_profiles_count_as_standard(self):
         devices.save_device_ports({self.host["mac"]: {"ports": [{"port": 22}], "ts": 1}})
         self.assertEqual([e["type"] for e in self.record([22, 80])], ["new_port"])
@@ -141,6 +163,7 @@ class TestTraceroute(unittest.TestCase):
  1:  192.168.4.1                                           3.046ms
  1:  192.168.4.1                                           2.500ms
  2:  no reply
+ 4:  send failed
  3:  100.64.0.1                                           11.2ms asymm  4
      Too many hops: pmtu 1500
 """
@@ -149,7 +172,21 @@ class TestTraceroute(unittest.TestCase):
         self.assertEqual(nettools.parse_tracepath(self.SAMPLE), [
             {"hop": 1, "ip": "192.168.4.1", "ms": 3.046},
             {"hop": 2, "ip": None, "ms": None},
-            {"hop": 3, "ip": "100.64.0.1", "ms": 11.2}])
+            {"hop": 3, "ip": "100.64.0.1", "ms": 11.2},
+            {"hop": 4, "ip": None, "ms": None}])
+
+    def test_timeout_returns_partial_hops(self):
+        saved = subprocess.run
+
+        def slow(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, 1, output=" 1:  192.168.4.1  3.0ms\n")
+        subprocess.run = slow
+        try:
+            res = nettools.traceroute("192.168.4.1")
+        finally:
+            subprocess.run = saved
+        self.assertTrue(res["partial"])
+        self.assertEqual(res["hops"][0]["ip"], "192.168.4.1")
 
     def test_scope_lock(self):
         for bad in ("8.8.8.8", "example.com", "192.168.4.0/24", "192.168.4.1-5", ""):
@@ -205,6 +242,8 @@ class TestRouterCheck(unittest.TestCase):
         self.assertEqual([f["severity"] for f in found], ["low", "low", "info"])
         self.assertIn("probably blocks", found[1]["advice"])
         self.assertEqual(nettools.router_findings({"igd": False, "external_ip": None, "mappings": []}), [])
+        off = {**base, "mappings": [{**base["mappings"][0], "enabled": False}]}
+        self.assertEqual([f["severity"] for f in nettools.router_findings(off)], ["low"])
 
 
 class TestScheduledSpeedtest(unittest.TestCase):
@@ -215,6 +254,8 @@ class TestScheduledSpeedtest(unittest.TestCase):
             self.assertFalse(engine.speedtest_due({"speedtest_hours": 0}, now=99999.0))
             self.assertFalse(engine.speedtest_due({"speedtest_hours": 1}, now=2000.0))
             self.assertTrue(engine.speedtest_due({"speedtest_hours": 1}, now=4600.0))
+            # A failed attempt holds off the next one like a saved result does.
+            self.assertFalse(engine.speedtest_due({"speedtest_hours": 1}, 4000.0, now=4600.0))
         finally:
             speedtest.load_last = saved
 
