@@ -13,7 +13,9 @@ import storage  # noqa: E402
 
 def isolate(tmp):
     """Point every data store at a temp dir."""
+    import nettools
     import settings
+    nettools.LOG_FILE = os.path.join(tmp, "internet_log.json")
     monitor.DATA_DIR = tmp
     monitor.KNOWN_FILE = os.path.join(tmp, "known.json")
     monitor.EVENTS_FILE = os.path.join(tmp, "events.json")

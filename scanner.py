@@ -380,6 +380,7 @@ def parse_nmap_xml(xml_text: str, raw_args: str = "") -> dict:
                 "product": (svc.get("product") if svc is not None else None),
                 "version": (svc.get("version") if svc is not None else None),
                 "extrainfo": (svc.get("extrainfo") if svc is not None else None),
+                "tunnel": (svc.get("tunnel") if svc is not None else None),
                 "cpe": cpes,
                 "cves": cves,
                 "scripts": scripts,

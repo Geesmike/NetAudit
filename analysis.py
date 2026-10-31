@@ -176,6 +176,19 @@ def analyse_host(host: dict, enrich_cve: bool = False) -> dict:
                 for sv, title, advice in _ssl_cert_findings(out):
                     add(sv, title, advice)
 
+        # Certificate read directly by fingerprint.py; nmap's ssl-cert output
+        # above already covers the same facts when that script ran.
+        tls = port.get("tls")
+        if tls and not any(sc.get("id") == "ssl-cert" for sc in port.get("scripts", [])):
+            if tls.get("self_signed"):
+                add("low", "Self-signed TLS certificate",
+                    "The certificate isn't signed by a trusted CA, so clients can't "
+                    "verify the device's identity. Fine for internal-only use.")
+            if tls.get("not_after") and tls["not_after"] < datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"):
+                add("medium", "Expired TLS certificate",
+                    f"The certificate expired on {tls['not_after'][:10]}. Clients will "
+                    "warn or refuse to connect. Renew it or update the firmware.")
+
         # CVE enrichment via CIRCL for detected CPEs
         if enrich_cve:
             # De-dupe by CVE id: vulners and CIRCL can both report the same

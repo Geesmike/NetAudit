@@ -25,7 +25,9 @@ from flask import Flask, Response, jsonify, render_template, request
 import analysis
 import devices as devices_mod
 import engine
+import fingerprint
 import monitor
+import nettools
 import oui
 import scanner
 import settings
@@ -129,6 +131,7 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
             rec["finished"] = time.time()
             return
         rec["status"] = "analysing"
+        fingerprint.probe_hosts(result["hosts"])
         analysis.analyse(result, enrich_cve=use_cve, prioritize=prioritize)
         # The scan's discovery pass is a fresh presence sighting too.
         engine.ingest([{f: h.get(f) for f in ("ip", "mac", "vendor", "hostname")}
@@ -138,7 +141,9 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
         labels = devices_mod.load_labels()
         result["hosts"] = [devices_mod.enrich(h, gw, h, labels)
                            for h in result["hosts"]]
-        devices_mod.record_host_ports(result["hosts"])
+        changes = devices_mod.record_host_ports(result["hosts"], profile)
+        if changes and settings.load()["alerts"]:
+            monitor.notify_events(changes)
         rec["result"] = result
         rec["status"] = "done"
         rec["finished"] = time.time()
@@ -463,6 +468,35 @@ def api_device_scan_status(key: str):
 def api_ping():
     ip = request.args.get("ip", "")
     return jsonify(devices_mod.ping(ip))
+
+
+# ---------------------------------------------------------------------------
+# Network tools: internet check + outage log, DNS, traceroute, router check
+# ---------------------------------------------------------------------------
+
+@app.route("/api/internet")
+def api_internet():
+    """Check now (TCP to 1.1.1.1 / 8.8.8.8, one DNS lookup) and return the outage log."""
+    return jsonify({"check": nettools.check_internet(_gateway()), "log": nettools.load_log()})
+
+
+@app.route("/api/dns")
+def api_dns():
+    return jsonify(nettools.dns_lookup(request.args.get("name", "")))
+
+
+@app.route("/api/traceroute")
+def api_traceroute():
+    res = nettools.traceroute(request.args.get("target", ""))
+    return jsonify(res), (400 if res.get("error") else 200)
+
+
+@app.route("/api/router")
+def api_router():
+    gw = _gateway()
+    if not gw:
+        return jsonify({"error": "No default gateway found."}), 400
+    return jsonify(nettools.router_check(gw))
 
 
 # ---------------------------------------------------------------------------

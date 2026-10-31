@@ -52,7 +52,9 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 |--------|----------------|
 | `engine.py` | **always-on sweep loop** (`LiveEngine`) + `ingest()`; started at app import |
 | `monitor.py` | presence store + `merge_sweep` (events, sessions, offline grace), alerts |
-| `lanid.py` | mDNS / UPnP names, models, services (LAN-only, stdlib) |
+| `lanid.py` | mDNS / UPnP / NetBIOS / WS-Discovery names, models, services (LAN-only, stdlib) |
+| `fingerprint.py` | TLS cert (own DER parser), web page, Cast/Roku probes on open ports |
+| `nettools.py` | internet check + outage log, DNS, traceroute, read-only UPnP router check |
 | `scanner.py` | nmap orchestration, XML parse, ARP table, **scope validation** |
 | `analysis.py` | risk heuristics + CVE enrichment (CIRCL) + disk cache |
 | `devices.py` | inventory/enrich, labels, ports store, forget/prune, overview, WoL, CSV |
@@ -119,6 +121,16 @@ overview / events only when `monitor.rev()` moved (every store write calls
   MUST stay logically identical, or the monitor store, scan merge, and labels
   won't line up.
 
+- **Port-change events only compare like-for-like profiles** (`devices.
+  port_change_events`): a quick scan covers fewer ports, so comparing it with a
+  standard one invents changes. An all-empty scan reports no closures either,
+  since the device is probably asleep.
+- **Traceroute keeps the scope lock**: private single addresses or the fixed
+  `internet` preset only, never an arbitrary public host.
+- **The router check must stay read-only**: only IGD `Get*` SOAP actions, only to
+  the default gateway. Never add `AddPortMapping`/`DeletePortMapping`.
+- **Never add device blocking via ARP spoofing**, even though Fing does it.
+
 ## Working-in-this-session gotchas (environment, not code)
 
 - **`pkill -f app.py` matches the Bash tool's own shell and kills it** (exit
@@ -139,6 +151,7 @@ overview / events only when `monitor.rev()` moved (every store write calls
 (newest 1000) · `cve_cache.json` (7-day TTL) · `oui.json` (~1.4 MB, ~40k
 vendors) · `device_labels.json` · `device_ports.json` · `settings.json`
 · `speedtest_last.json` + `speedtest_history.json` (newest 100)
+· `internet_log.json` (outages, newest 200)
 · `netaudit.pid` + `netaudit.log`.
 
 `device_ports.json` is the per-device port store (`{key: {ports, severity, ts}}`),
@@ -182,10 +195,17 @@ defensive-only charter above.
    degrades to stale/empty offline. Background sweeps never set it, so the
    always-on engine stays fully local.
 
-LAN-only (never leaves the local segment): mDNS (5353) and SSDP (1900)
-queries plus UPnP description fetches from `lanid.py`, each sweep — the
-description is only fetched from the responding device's own private IP.
+LAN-only (never leaves the local segment): mDNS (5353), SSDP (1900), NetBIOS
+(137) and WS-Discovery (3702) queries plus UPnP description fetches from
+`lanid.py`, each sweep — the description is only fetched from the responding
+device's own private IP. `fingerprint.py` reads one page / handshake from a
+scanned device's open ports; `nettools.router_check` talks only to the gateway.
 Wake-on-LAN sends a UDP broadcast on demand.
+
+7. `1.1.1.1:443`, `8.8.8.8:53`, one DNS lookup — internet check. On demand
+   (`/api/internet`), or each sweep only if the user opts in (`internet_watch`).
+   Off by default, as are scheduled speed tests (`speedtest_hours`).
+8. `tracepath` to `1.1.1.1` — only for `/api/traceroute?target=internet`.
 
 Don't add external calls without flagging it — users expect this to stay local.
 

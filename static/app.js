@@ -363,7 +363,9 @@ function renderSecurity() {
 
 const EV_GROUPS = {
   presence: ["device_offline", "device_online"],
-  identity: ["ip_change", "mac_change"],
+  identity: ["ip_change", "mac_change", "ip_conflict"],
+  new_port: ["new_port", "closed_port"],
+  internet: ["internet_down", "internet_up"],
 };
 
 function eventParts(e, name) {
@@ -375,6 +377,10 @@ function eventParts(e, name) {
     case "new_port": return ["!", "port", `${n} ${escapeHtml(e.detail || "opened a port")}`];
     case "ip_change": return ["~", "ident", `${n} moved <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "mac_change": return ["~", "ident", `${n} changed hardware address <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "closed_port": return ["-", "port", `${n} ${escapeHtml(e.detail || "closed a port")}`];
+    case "ip_conflict": return ["!", "port", `${n} ${escapeHtml(e.detail || "took over an address")}`];
+    case "internet_down": return ["↓", "down", `<b>internet</b> went down <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "internet_up": return ["↑", "up", `<b>internet</b> came back`];
     default: return ["*", "", `${n} ${escapeHtml(e.detail || "changed")}`];
   }
 }
@@ -521,6 +527,7 @@ function renderModal(d, fillInputs) {
     ["maker", d.vendor || "unknown"],
     ["model", d.model],
     ["hostname", d.hostname],
+    ["workgroup", d.workgroup],
     ["kind", d.type_label],
     ["first seen", fmtTime(d.first_seen)],
     ["uptime", `${pct(d.uptime_24h)} today, ${pct(d.uptime_7d)} this week`],
@@ -574,6 +581,22 @@ function cvesHtml(p) {
   }).join("") + `</div>`;
 }
 
+function probeHtml(p) {
+  const lines = [];
+  if (p.http) {
+    const bits = [p.http.server, p.http.title && `"${p.http.title}"`,
+      p.http.realm && `login: ${p.http.realm}`, p.http.redirect && `→ ${p.http.redirect}`].filter(Boolean);
+    if (bits.length) lines.push(`web: ${bits.join(" · ")}`);
+  }
+  if (p.tls) {
+    const bits = [p.tls.subject, p.tls.issuer && !p.tls.self_signed && `by ${p.tls.issuer}`,
+      p.tls.self_signed && "self-signed", p.tls.not_after && `expires ${p.tls.not_after.slice(0, 10)}`,
+      p.tls.tls_version, ...(p.tls.sans || []).slice(0, 4)].filter(Boolean);
+    if (bits.length) lines.push(`cert: ${bits.join(" · ")}`);
+  }
+  return lines.map((l) => `<div class="port-probe">${escapeHtml(l)}</div>`).join("");
+}
+
 function portRowHtml(p) {
   const ver = [p.product, p.version, p.extrainfo].filter(Boolean).join(" ");
   const sev = p.severity || "info";
@@ -583,7 +606,7 @@ function portRowHtml(p) {
       <span class="port-svc">${escapeHtml(p.service || "unknown")}</span>
       ${ver ? `<span class="port-ver">${escapeHtml(ver)}</span>` : ""}
       <span class="sev sev-${sev}">${escapeHtml(sev)}${ncve ? ` · ${ncve} cve` : ""}</span>
-    </div>${findingsHtml(p)}${cvesHtml(p)}${scriptHtml(p)}</div>`;
+    </div>${probeHtml(p)}${findingsHtml(p)}${cvesHtml(p)}${scriptHtml(p)}</div>`;
 }
 
 function renderPorts(ports, ts, portsState) {
@@ -1027,6 +1050,8 @@ function fillSettings(d) {
   selectValue("#set-interval", s.interval);
   selectValue("#set-port-hours", s.port_refresh_hours);
   selectValue("#set-forget", s.forget_randomized_days);
+  $("#set-internet").checked = s.internet_watch;
+  selectValue("#set-speed", s.speedtest_hours);
 }
 
 $("#set-form").addEventListener("submit", (e) => {
@@ -1040,6 +1065,8 @@ $("#set-form").addEventListener("submit", (e) => {
     interval: $("#set-interval").value,
     port_refresh_hours: $("#set-port-hours").value,
     forget_randomized_days: $("#set-forget").value,
+    internet_watch: $("#set-internet").checked,
+    speedtest_hours: $("#set-speed").value,
   }).then((d) => {
     if (d.error) { $("#set-msg").textContent = "[ERR] " + d.error; return; }
     fillSettings(d);
@@ -1054,6 +1081,65 @@ $("#set-reset").addEventListener("click", () => {
     $("#set-msg").textContent = d.error ? "[ERR] " + d.error : "[OK] new baseline started. Sweeping now…";
     poll();
   });
+});
+
+/* ---------------------- network tools ---------------------- */
+
+function runTool(label, url, format) {
+  const out = $("#tool-out");
+  out.classList.remove("hidden");
+  out.textContent = `$ ${label} …`;
+  fetch(url).then((r) => r.json()).then((d) => {
+    out.textContent = `$ ${label}\n` + (d.error ? `[ERR] ${d.error}` : format(d));
+  }).catch(() => { out.textContent = `$ ${label}\n[ERR] request failed`; });
+}
+
+function fmtInternet(d) {
+  const c = d.check;
+  const tag = c.state === "ok" ? "[OK]" : c.state === "degraded" ? "[WARN]" : "[ERR]";
+  const lines = [`${tag} ${c.state === "ok" ? "online" : c.state}${c.cause ? ": " + c.cause : ""}`,
+    `router   ${c.gateway || "?"} ${c.gateway_up === false ? "no ping reply" : c.gateway_up ? "answers" : "unknown"}`,
+    `internet ${c.wan_ms === null ? "unreachable" : c.wan_ms + " ms to connect"}`,
+    `dns      ${c.dns_ok ? "resolving" : "not resolving"}`];
+  const outages = (d.log.outages || []).slice(-5).reverse();
+  lines.push("", outages.length ? "recent outages:" : "no outages logged (turn on logging in config).");
+  outages.forEach((o) => lines.push(`  ${fmtTime(o.start)} → ${o.end ? fmtTime(o.end) : "ongoing"}  ${o.cause || ""}`));
+  return lines.join("\n");
+}
+
+function fmtRouter(d) {
+  const lines = [`gateway ${d.gateway}`, `upnp    ${d.igd ? "port mapping enabled" : d.ssdp ? "answers, but no port mapping service" : "no answer"}`];
+  if (d.external_ip) lines.push(`wan ip  ${d.external_ip}`);
+  d.mappings.forEach((m) => lines.push(`forward ${m.external_port}/${m.protocol} → ${m.internal_ip}:${m.internal_port}  ${m.description || ""}`));
+  d.findings.forEach((f) => lines.push(`[${f.severity.toUpperCase()}] ${f.title}`, `    ${f.advice}`));
+  if (!d.findings.length) lines.push("[OK] nothing forwarded through UPnP.");
+  return lines.join("\n");
+}
+
+function fmtDns(d) {
+  return d.results.map((r) => `${r.server.padEnd(16)} ${r.ms === null ? "–" : r.ms + " ms"}  ${
+    r.error ? "[ERR] " + r.error : r.answers.join(", ") || "no records"}`).join("\n");
+}
+
+function fmtTrace(d) {
+  return d.hops.map((h) => `${String(h.hop).padStart(2)}  ${(h.ip || "*").padEnd(16)} ${h.ms === null ? "" : h.ms + " ms"}`).join("\n")
+    + (d.partial ? "\n[--] timed out, showing the hops so far." : "");
+}
+
+const traceTo = (target, label) => runTool(`tracepath ${label}`, "/api/traceroute?target=" + encodeURIComponent(target), fmtTrace);
+
+$("#tool-internet").addEventListener("click", () => runTool("check internet", "/api/internet", fmtInternet));
+$("#tool-router").addEventListener("click", () => runTool("check router", "/api/router", fmtRouter));
+$("#tool-trace-net").addEventListener("click", () => traceTo("internet", "internet"));
+$("#tool-trace-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const t = $("#tool-trace").value.trim();
+  traceTo(t, t);
+});
+$("#tool-dns-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const n = $("#tool-dns").value.trim();
+  runTool(`dns ${n}`, "/api/dns?name=" + encodeURIComponent(n), fmtDns);
 });
 
 /* ---------------------- boot ---------------------- */

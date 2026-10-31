@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 
 import analysis
+import fingerprint
 import identify
 import lanid
 import monitor
@@ -66,8 +67,32 @@ def save_device_ports(store: dict) -> None:
     monitor.bump()
 
 
-def record_host_ports(hosts: list[dict]) -> None:
-    """Persist each scanned host's ports into the per-device store."""
+def port_change_events(key: str, host: dict, old: dict | None, profile: str,
+                       now: float | None = None) -> list[dict]:
+    """
+    "new_port" / "closed_port" events between a device's stored ports and a new
+    scan. Only like-for-like scans compare: a quick scan covers fewer ports than
+    a standard one, so anything else would report phantom changes. A scan that
+    finds nothing open reports no closures, as the device is likely just asleep.
+    """
+    if not old or old.get("profile", "standard") != profile:
+        return []
+    before = {p["port"] for p in old.get("ports", [])}
+    after = {p["port"] for p in host.get("ports", [])}
+    events = []
+    opened, closed = sorted(after - before), sorted(before - after)
+    if opened:
+        events.append(monitor.make_event("new_port", key, host,
+                                         "opened " + ", ".join(map(str, opened)), now))
+    if closed and after:
+        events.append(monitor.make_event("closed_port", key, host,
+                                         "closed " + ", ".join(map(str, closed)), now))
+    return events
+
+
+def record_host_ports(hosts: list[dict], profile: str = "standard") -> list[dict]:
+    """Persist each scanned host's ports into the per-device store and log what changed."""
+    events: list[dict] = []
     with _PORTS_LOCK:
         store = load_device_ports()
         now = time.time()
@@ -75,9 +100,13 @@ def record_host_ports(hosts: list[dict]) -> None:
             key = dev_key(h.get("mac"), h.get("ip"))
             if not key:
                 continue
-            store[key] = {"ports": h.get("ports", []),
-                          "severity": h.get("severity", "info"), "ts": now}
+            events += port_change_events(key, h, store.get(key), profile, now)
+            store[key] = {"ports": h.get("ports", []), "profile": profile,
+                          "severity": h.get("severity", "info"), "ts": now,
+                          "probe": h.get("probe")}
         save_device_ports(store)
+    monitor.add_events(events)
+    return events
 
 
 # -- labels (custom name / notes / type override) --------------------------
@@ -237,6 +266,7 @@ def scan_device_ports(ip: str, mac: str | None, profile: str = "standard",
                                    safe_scripts=safe_scripts)
     if res.get("error"):
         return None, res["error"]
+    fingerprint.probe_hosts(res["hosts"])
     analysis.analyse(res, enrich_cve=use_cve, prioritize=prioritize)
     hosts = res["hosts"]
     # `--open` drops a host that has zero open ports, so synthesize an empty
@@ -250,10 +280,11 @@ def scan_device_ports(ip: str, mac: str | None, profile: str = "standard",
             h["mac"] = mac   # keep the same MAC key the card uses
     labels = load_labels()
     hosts = [enrich(h, gateway, h, labels) for h in hosts]
-    record_host_ports(hosts)
+    events = record_host_ports(hosts, profile)
     host = next((h for h in hosts if h.get("ip") == ip), None)
     if host:
         host["ts"] = time.time()
+        host["port_events"] = events
     return host, None
 
 
@@ -326,18 +357,22 @@ def enrich(entry: dict, gateway: str | None = None,
 
     if port_rec:
         scan_host = {"ports": port_rec.get("ports", []),
-                     "severity": port_rec.get("severity")}
+                     "severity": port_rec.get("severity"),
+                     "probe": port_rec.get("probe")}
+    probe = (scan_host or {}).get("probe") or {}
     port_ints = _port_ints(entry, scan_host)
-    vend = oui.vendor(mac) or ident.get("manufacturer") or entry.get("vendor")
+    vend = (oui.vendor(mac) or ident.get("manufacturer") or probe.get("manufacturer")
+            or entry.get("vendor"))
     hostname = _clean_hostname(ident.get("hostname")) or _clean_hostname(entry.get("hostname"))
-    services = ident.get("services") or []
+    services = list(dict.fromkeys((ident.get("services") or []) + (probe.get("services") or [])))
+    model = ident.get("model") or probe.get("model")
     tkey = lab.get("type") or identify.guess_type(
         vend, hostname or entry.get("hostname"), port_ints, ip, gateway,
-        services=services, model=ident.get("model"))
+        services=services, model=model)
     desc = identify.describe(tkey)
     randomized = bool(mac and oui.is_locally_administered(mac))
     fallback = f"Private device (.{ip.rsplit('.', 1)[-1]})" if randomized and ip else (vend or ip)
-    name = lab.get("name") or ident.get("name") or hostname or fallback
+    name = lab.get("name") or ident.get("name") or probe.get("name") or hostname or fallback
 
     ports_ts = port_rec.get("ts") if port_rec else (scan_host or {}).get("ts")
     if ports_ts is None and not port_rec and not scan_host:
@@ -359,7 +394,9 @@ def enrich(entry: dict, gateway: str | None = None,
         "vendor": vend,
         "name": name,
         "hostname": hostname,
-        "model": ident.get("model"),
+        "model": model,
+        "workgroup": ident.get("workgroup"),
+        "probe": probe or None,
         "services": [lanid.SERVICE_LABELS.get(s, s) for s in services],
         "custom_name": bool(lab.get("name")),
         "notes": lab.get("notes", ""),
@@ -586,6 +623,11 @@ def _cmd(args: list[str], timeout: int = 5) -> str:
         return ""
 
 
+def dns_servers() -> list[str]:
+    resolv = _cmd(["resolvectl", "dns"]) or _cmd(["cat", "/etc/resolv.conf"])
+    return sorted(set(re.findall(r"(\d+\.\d+\.\d+\.\d+)", resolv)))
+
+
 def netinfo(include_public: bool = True) -> dict:
     info: dict = {"local_ip": None, "cidr": None, "gateway": None,
                   "dns": [], "ssid": None, "iface": None,
@@ -608,10 +650,7 @@ def netinfo(include_public: bool = True) -> dict:
             info["cidr"] = cidr
             break
 
-    # DNS servers
-    resolv = _cmd(["resolvectl", "dns"]) or _cmd(["cat", "/etc/resolv.conf"])
-    dns = re.findall(r"(\d+\.\d+\.\d+\.\d+)", resolv)
-    info["dns"] = sorted(set(dns))
+    info["dns"] = dns_servers()
 
     # WiFi SSID — `iw` is instant and reliable; nmcli as a fallback.
     ssid = ""

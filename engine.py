@@ -11,7 +11,11 @@ dashboard never shows stale data:
                     sessions, IP/MAC changes, new-device events (monitor.merge_sweep)
     4. tidy         drop long-gone randomized-MAC ghosts and orphan port records
     5. ports        refresh ONE device's open ports whose data is oldest /
-                    older than `port_refresh_hours`, raising "new_port" events
+                    older than `port_refresh_hours`, raising "new_port" /
+                    "closed_port" events, and read its web pages + TLS certs
+    6. internet     opt-in: log outages (`internet_watch`) and run scheduled
+                    speed tests (`speedtest_hours`). These are the only steps
+                    that leave the LAN, and both are off by default.
 
 "Scan now" kicks the loop to sweep immediately. Every scan path validates
 scope first (scanner.validate_target).
@@ -25,8 +29,10 @@ import time
 import devices
 import lanid
 import monitor
+import nettools
 import scanner
 import settings
+import speedtest
 
 # Don't retry a device whose background port scan just failed for this long.
 PORT_RETRY_SECS = 3600
@@ -48,6 +54,13 @@ def ingest(found: list[dict], target: str, *, authoritative: bool,
     if seeded and events and alerts:
         monitor.notify_events(events)
     return events
+
+
+def speedtest_due(s: dict, now: float | None = None) -> bool:
+    if not s["speedtest_hours"]:
+        return False
+    last = (speedtest.load_last() or {}).get("ts") or 0
+    return (now or time.time()) - last >= s["speedtest_hours"] * 3600
 
 
 class LiveEngine:
@@ -151,6 +164,14 @@ class LiveEngine:
             self.last_check = time.time()
             if s["auto_ports"]:
                 self._refresh_ports(s)
+            if s["internet_watch"]:
+                self.phase = "checking the internet"
+                events = nettools.watch_internet(nettools.check_internet(nettools.default_gateway()))
+                if s["alerts"]:
+                    monitor.notify_events(events)
+            if speedtest_due(s):
+                self.phase = "testing internet speed"
+                speedtest.run()
         except scanner.ScopeError as exc:
             self.last_error = str(exc)
         except Exception as exc:  # noqa: BLE001 - keep the loop alive
@@ -186,18 +207,11 @@ class LiveEngine:
         ip = entry["ip"]
         self._port_attempts[key] = time.time()
         self.phase = f"checking open ports on {ip}"
-        before = {p["port"] for p in (devices.load_device_ports().get(key) or {}).get("ports", [])}
-        had_record = key in devices.load_device_ports()
         host, err = devices.scan_device_ports(ip, entry.get("mac"), "standard", use_cve=True)
         if err or not host:
             return
-        opened = sorted({p["port"] for p in host.get("ports", [])} - before)
-        if had_record and opened:
-            ev = monitor.make_event("new_port", key, entry,
-                                    "opened " + ", ".join(map(str, opened)))
-            monitor.add_events([ev])
-            if s["alerts"]:
-                monitor.notify_events([ev])
+        if host.get("port_events") and s["alerts"]:
+            monitor.notify_events(host["port_events"])
 
     # -- introspection -----------------------------------------------------
 
