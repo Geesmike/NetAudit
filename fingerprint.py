@@ -25,6 +25,7 @@ import time
 import scanner
 
 TIMEOUT = 3.0
+READ_BUDGET = 5.0           # seconds to read one page body, however slowly it arrives
 MAX_PORTS = 12              # per host, so one busy device can't stall a sweep
 TLS_PORTS = {443, 4443, 5001, 8009, 8443, 9443}
 HTTP_PORTS = {80, 81, 3000, 5000, 8000, 8008, 8060, 8080, 8081, 8888}
@@ -169,6 +170,18 @@ def read_tls_cert(ip: str, port: int, timeout: float = TIMEOUT) -> dict | None:
 # HTTP
 # ---------------------------------------------------------------------------
 
+def _read_body(resp, deadline: float, limit: int = 65536) -> bytes:
+    """Read up to `limit` bytes, stopping at `deadline`. The socket timeout only
+    bounds each read, so a device dripping bytes could otherwise stall a sweep."""
+    out = b""
+    while len(out) < limit and time.time() < deadline:
+        chunk = resp.read1(limit - len(out))
+        if not chunk:
+            break
+        out += chunk
+    return out
+
+
 def _http_get(ip: str, port: int, path: str = "/", tls: bool = False,
               timeout: float = TIMEOUT) -> tuple[int, dict, str] | None:
     scanner.validate_target(ip)
@@ -181,7 +194,7 @@ def _http_get(ip: str, port: int, path: str = "/", tls: bool = False,
         try:
             conn.request("GET", path, headers={"User-Agent": "NetAudit/1.0", "Accept": "*/*"})
             resp = conn.getresponse()
-            body = resp.read(65536).decode("utf-8", "replace")
+            body = _read_body(resp, time.time() + READ_BUDGET).decode("utf-8", "replace")
             return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
         finally:
             conn.close()
@@ -206,13 +219,22 @@ def http_probe(ip: str, port: int, tls: bool = False) -> dict | None:
 def parse_cast_info(body: str) -> dict:
     try:
         data = json.loads(body)
-        info = data.get("device_info") or {}
-    except (ValueError, AttributeError):
+    except ValueError:
         return {}
-    if not data.get("name") and not info:
+    if not isinstance(data, dict):
         return {}
-    return {"name": data.get("name"), "model": info.get("model_name"),
-            "manufacturer": info.get("manufacturer"), "services": ["_googlecast._tcp"]}
+    info = data.get("device_info")
+    info = info if isinstance(info, dict) else {}
+
+    def text(value):     # a device can send anything here, not just strings
+        return value if isinstance(value, str) else None
+
+    name = text(data.get("name"))
+    model = text(info.get("model_name"))
+    if not name and not model:
+        return {}
+    return {"name": name, "model": model, "manufacturer": text(info.get("manufacturer")),
+            "services": ["_googlecast._tcp"]}
 
 
 def parse_roku_info(body: str) -> dict:
@@ -277,5 +299,5 @@ def probe_hosts(hosts: list[dict]) -> None:
         for fut in [pool.submit(probe_host, h) for h in todo]:
             try:
                 fut.result()
-            except (scanner.ScopeError, OSError, ValueError):
+            except Exception:  # noqa: BLE001 - a device's odd reply must never fail a scan
                 pass

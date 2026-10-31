@@ -146,8 +146,8 @@ def guess_type(vendor: str | None, hostname: str | None,
     if any(iv in v for iv in iot_vendors):
         return "iot"
 
-    # 62078 is Apple's device-sync service, only ever on iPhones and iPads. This
-    # names them even behind a private MAC, where the vendor can't.
+    # 62078 is Apple's device-sync service, normally an iPhone or iPad. Apple TVs
+    # were caught by their services above. This works behind a private MAC too.
     if _has(ports, 62078):
         return "phone"
 

@@ -198,7 +198,7 @@ def parse_tracepath(text: str) -> list[dict]:
             continue
         num = int(m.group(1))
         hop = hops.setdefault(num, {"hop": num, "ip": None, "ms": None})
-        if m.group(2) != "no" and not hop["ip"]:
+        if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", m.group(2)) and not hop["ip"]:
             hop["ip"] = m.group(2)
             ms = re.search(r"([\d.]+)ms", m.group(3))
             hop["ms"] = float(ms.group(1)) if ms else None
@@ -220,7 +220,9 @@ def traceroute(target: str, max_hops: int = 16) -> dict:
         out = subprocess.run(["tracepath", "-n", "-m", str(max_hops), ip],
                              capture_output=True, text=True, timeout=90)
     except subprocess.TimeoutExpired as exc:
-        partial = exc.stdout.decode("utf-8", "replace") if exc.stdout else ""
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
         return {"target": ip, "hops": parse_tracepath(partial), "partial": True}
     except OSError:
         return {"error": "tracepath is not installed (package iputils-tracepath)."}
@@ -321,7 +323,7 @@ def router_findings(res: dict) -> list[dict]:
         out.append({"severity": "low", "title": "UPnP port mapping is enabled",
                     "advice": "Any device on your network can open ports to the internet "
                               "without asking. Turn it off unless a game or app needs it."})
-    for m in res["mappings"]:
+    for m in [m for m in res["mappings"] if m.get("enabled", True)]:
         reach = ("Your ISP's address sharing probably blocks it from the internet for now."
                  if behind_nat else "This service may be reachable from the internet.")
         out.append({"severity": "low" if behind_nat else "medium",
