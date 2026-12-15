@@ -89,6 +89,7 @@ function poll() {
         state.devices = d.devices || [];
         state.overview = d.overview;
         state.events = d.events || [];
+        state.guard = d.guard || null;
         renderSummary();
         renderBoard();
         renderSecurity();
@@ -114,19 +115,25 @@ function renderLive() {
   if (s.sweeping) {
     dot.classList.add("busy");
     text = `sweeping: ${s.phase}…`;
+  } else if (s.paused_until) {
+    text = `paused until ${hm(s.paused_until)}` + (s.last_check ? `, last sweep ${ago(s.last_check)}` : "");
+  } else if (s.running && s.hold) {
+    text = (s.hold.until ? `waiting for scan hours, next ${hm(s.hold.until)}` : "no scan hours selected")
+      + (s.last_check ? `, last sweep ${ago(s.last_check)}` : "");
   } else if (s.running) {
     dot.classList.add("on");
     const next = s.next_check ? Math.max(0, Math.round(s.next_check - now())) : null;
     text = `live, last sweep ${ago(s.last_check)}` + (next !== null ? `, next in ${mmss(next)}` : "");
   } else {
-    text = "background watching is off" + (s.last_check ? `, last sweep ${ago(s.last_check)}` : "");
+    text = "scanning when asked" + (s.last_check ? `, last sweep ${ago(s.last_check)}` : "");
   }
   if (s.last_error) text += ` [ERR] ${s.last_error}`;
   $("#live-text").textContent = text;
   $("#sweep-now").disabled = !!s.sweeping;
   $("#set-notify-hint").textContent = s.notify_available ? "" : "(notify-send isn't installed)";
-  $("#set-state").textContent = s.running ? `# sweeping every ${Math.round(s.interval / 60)} min` : "# background watching is off";
+  $("#set-state").textContent = "# alerts, background checks, phone";
   $("#status-right").textContent = `${s.target || ""}  sweeps ${s.checks}`;
+  renderSchedule();
 }
 
 function sweepNow() {
@@ -172,8 +179,193 @@ function renderSummary() {
   } else {
     bits.push(`<span class="g">No problems found.</span>`);
   }
+  if (o.ignored) bits.push(`<span class="dim">${plural(o.ignored, "device", "devices")} ignored.</span>`);
   el.innerHTML = bits.join(" ");
 }
+
+/* ---------------------- scan control ---------------------- */
+// When netaudit scans on its own: all day, during chosen hours, or only when
+// asked. The hour bar is a 24-bit mask (bit h = hour h, local time), painted
+// with the same block characters as the presence bars.
+
+const sched = { live: true, useHours: false, mask: 0xFFFF80, interval: 120, loaded: false };
+let hbPaint = null;          // {on} while dragging across the hour bar
+let maskTimer = null;
+
+function hm(ts) {
+  const d = new Date(ts * 1000), p2 = (n) => String(n).padStart(2, "0");
+  const today = new Date().toDateString() === d.toDateString();
+  return `${today ? "" : d.toLocaleDateString(undefined, { weekday: "short" }) + " "}${p2(d.getHours())}:${p2(d.getMinutes())}`;
+}
+function every(sec) { return sec % 3600 === 0 ? (sec === 3600 ? "hour" : `${sec / 3600} h`) : `${Math.round(sec / 60)} min`; }
+function hourOn(mask, h) { return ((mask >> h) & 1) === 1; }
+
+// Runs of hours that are on, as [start, end) with end possibly past 24 when a
+// run wraps midnight (22-06 is [22, 30]).
+function hourRuns(mask) {
+  const runs = [];
+  let start = null;
+  for (let h = 0; h <= 24; h++) {
+    const on = h < 24 && hourOn(mask, h);
+    if (on && start === null) start = h;
+    if (!on && start !== null) { runs.push([start, h]); start = null; }
+  }
+  if (runs.length > 1 && runs[0][0] === 0 && runs[runs.length - 1][1] === 24) {
+    const last = runs.pop();
+    runs[0] = [last[0], runs[0][1] + 24];
+  }
+  return runs;
+}
+function runsText(mask, sep = "–", join = ", ") {
+  const p2 = (n) => String(n).padStart(2, "0");
+  return hourRuns(mask).map(([a, b]) => `${p2(a)}${sep}${p2(b > 24 ? b - 24 : b)}`).join(join);
+}
+function flag(sec) { return sec % 3600 === 0 ? `${sec / 3600}h` : `${Math.round(sec / 60)}m`; }
+
+function schedMode() { return !sched.live ? "manual" : sched.useHours ? "hours" : "watch"; }
+
+function renderSchedule() {
+  if (!sched.loaded) return;
+  const st = state.status || {};
+  const mode = schedMode();
+  const paused = st.paused_until;
+  $$("#sc-modes button").forEach((b) => b.setAttribute("aria-checked", b.dataset.mode === mode ? "true" : "false"));
+  $("#sc-every-wrap").classList.toggle("hidden", mode === "manual");
+  $("#sc-pause").classList.toggle("hidden", mode === "manual" || !!paused);
+  $("#sc-resume").classList.toggle("hidden", !paused);
+  $("#hourbar").classList.toggle("hidden", mode !== "hours");
+  if (document.activeElement !== $("#sc-interval")) selectValue("#sc-interval", sched.interval);
+
+  $("#hourbar").classList.toggle("paused", !!paused);
+  const full = sched.mask === 0xFFFFFF;
+  $("#p-cmd").textContent = paused ? `watch --paused-until ${hm(paused)}`
+    : mode === "manual" ? "scan --when-asked"
+      : mode === "hours" ? `watch --every ${flag(sched.interval)} --hours ${full ? "00-24" : runsText(sched.mask, "-", ",") || "none"}`
+        : `watch --every ${flag(sched.interval)}`;
+
+  let line;
+  if (paused) {
+    line = `Paused until ${hm(paused)}. Nothing scans on its own until then; press s to scan anyway.`
+      + (st.sweeping ? " The scan already running is finishing." : "");
+  } else if (st.sweeping) line = `Scanning now: ${st.phase}…`;
+  else if (mode === "manual") line = "Scans only when you press s. Background port checks wait too.";
+  else if (mode === "hours" && !sched.mask) line = "No hours chosen, so nothing scans on its own. Click or drag across the hours below.";
+  else {
+    const when = mode === "hours" && !full ? `between ${runsText(sched.mask)}` : "day and night";
+    const next = st.hold && st.hold.until ? `Next scan at ${hm(st.hold.until)}.`
+      : st.next_check ? `Next in ${mmss(Math.max(0, Math.round(st.next_check - now())))}.` : "";
+    line = `Scans every ${every(sched.interval)}, ${when}. ${next}`;
+  }
+  $("#sc-state").textContent = line;
+  renderHourbar();
+}
+
+function renderHourbar() {
+  if (schedMode() !== "hours") return;
+  const cur = new Date().getHours();
+  const cells = $("#hb-cells");
+  if (cells.children.length !== 24) {
+    cells.innerHTML = Array.from({ length: 24 }, (_, h) =>
+      `<button type="button" class="hb-cell" data-h="${h}"></button>`).join("");
+  }
+  [...cells.children].forEach((b, h) => {
+    const on = hourOn(sched.mask, h);
+    b.textContent = on ? "██" : "░░";
+    b.classList.toggle("on", on);
+    b.classList.toggle("now", h === cur);
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+    const p2 = (n) => String(n).padStart(2, "0");
+    b.setAttribute("aria-label", `${p2(h)}:00 to ${p2(h + 1)}:00, ${on ? "scans" : "no scans"}${h === cur ? ", now" : ""}`);
+    b.title = `${p2(h)}:00–${p2(h + 1)}:00 ${on ? "on" : "off"}`;
+  });
+}
+
+function saveSchedule(changes, msg) {
+  return post("/api/settings", changes).then((d) => {
+    if (d.error) { $("#sc-state").textContent = "[ERR] " + d.error; return; }
+    fillSettings(d);
+    if (msg) $("#sc-state").textContent = msg;
+    poll();
+  });
+}
+
+function setMask(mask, save) {
+  sched.mask = mask;
+  renderSchedule();
+  if (!save) return;
+  clearTimeout(maskTimer);
+  maskTimer = setTimeout(() => saveSchedule({ scan_hours: sched.mask }), 450);
+}
+
+function paintCell(cell) {
+  const h = +cell.dataset.h;
+  const bit = 1 << h;
+  const mask = hbPaint.on ? (sched.mask | bit) : (sched.mask & ~bit);
+  if (mask !== sched.mask) setMask(mask, false);
+}
+
+$("#sc-modes").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-mode]");
+  if (!b) return;
+  const m = b.dataset.mode;
+  const changes = m === "manual" ? { live: false } : { live: true, use_hours: m === "hours" };
+  saveSchedule(changes);
+});
+$("#sc-modes").addEventListener("keydown", (e) => {
+  if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  const btns = $$("#sc-modes button");
+  const i = btns.indexOf(document.activeElement);
+  const next = btns[(i + (e.key === "ArrowRight" ? 1 : btns.length - 1)) % btns.length];
+  next.focus();
+  next.click();
+  e.preventDefault();
+});
+$("#sc-interval").addEventListener("change", (e) => saveSchedule({ interval: e.target.value }));
+$("#sc-pause").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-pause]");
+  if (b) post("/api/pause", { minutes: +b.dataset.pause }).then(() => poll());
+});
+$("#sc-resume").addEventListener("click", () => post("/api/pause", { minutes: 0 }).then(() => poll()));
+
+const cellsEl = $("#hb-cells");
+cellsEl.addEventListener("pointerdown", (e) => {
+  const cell = e.target.closest(".hb-cell");
+  if (!cell || e.button !== 0) return;
+  cell.releasePointerCapture?.(e.pointerId);   // let a touch drag move across cells
+  hbPaint = { on: !hourOn(sched.mask, +cell.dataset.h) };
+  paintCell(cell);
+  e.preventDefault();
+});
+cellsEl.addEventListener("pointermove", (e) => {
+  if (!hbPaint) return;
+  const cell = document.elementFromPoint(e.clientX, e.clientY)?.closest(".hb-cell");
+  if (cell) paintCell(cell);
+});
+window.addEventListener("pointerup", () => {
+  if (!hbPaint) return;
+  hbPaint = null;
+  setMask(sched.mask, true);
+});
+cellsEl.addEventListener("click", (e) => {
+  const cell = e.target.closest(".hb-cell");
+  if (!cell || e.detail !== 0) return;          // pointer clicks were handled on pointerdown
+  setMask(sched.mask ^ (1 << +cell.dataset.h), true);
+});
+cellsEl.addEventListener("keydown", (e) => {
+  const cell = e.target.closest(".hb-cell");
+  if (!cell || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  const h = (+cell.dataset.h + (e.key === "ArrowRight" ? 1 : 23)) % 24;
+  cellsEl.children[h].focus();
+  e.preventDefault();
+});
+$(".hb-presets").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-hours]");
+  if (!b) return;
+  const [a, z] = b.dataset.hours.split("-").map(Number);
+  let mask = 0;
+  for (let h = a; h < z; h++) mask |= 1 << h;
+  setMask(mask, true);
+});
 
 /* ---------------------- hosts table ---------------------- */
 
@@ -193,6 +385,7 @@ $("#dev-q").addEventListener("input", (e) => { state.q = e.target.value.trim().t
 
 function matches(d) {
   const f = state.filter;
+  if (f === "ignored") { if (!d.ignored) return false; } else if (d.ignored) return false;
   if (f === "online" && !d.online) return false;
   if (f === "offline" && d.online) return false;
   if (f === "new" && !d.is_new) return false;
@@ -279,10 +472,10 @@ function rowHtml(d, i, slots) {
     ? `<span class="st up">● up</span>`
     : `<span class="st away" title="last seen ${escapeHtml(fmtTime(d.last_seen))}">○ ${ago(d.last_seen).replace(" ago", "")}</span>`;
   const label = `${d.name}, ${d.online ? "up" : "away"}${hasIssues(d) ? ", needs attention" : ""}`;
-  return `<div class="hrow ${d.online ? "" : "off"} ${i === state.sel ? "sel" : ""}" data-key="${escapeHtml(d.key)}" data-i="${i}"
+  return `<div class="hrow ${d.online ? "" : "off"} ${d.ignored ? "ign" : ""} ${i === state.sel ? "sel" : ""}" data-key="${escapeHtml(d.key)}" data-i="${i}"
       role="button" tabindex="0" aria-label="${escapeHtml(label)}">
     ${st}
-    <span class="nm"><span class="n">${escapeHtml(d.name || d.ip)}</span>${d.is_new ? '<span class="new">[new]</span>' : ""}<span class="k">${escapeHtml(kind || "")}</span></span>
+    <span class="nm"><span class="n">${escapeHtml(d.name || d.ip)}</span>${d.is_new ? '<span class="new">[new]</span>' : ""}${d.quiet ? '<span class="q" title="joins and leaves muted">~</span>' : ""}<span class="k">${escapeHtml(kind || "")}</span></span>
     <span class="ip">${escapeHtml(d.ip)}</span>
     <span class="ph" title="last 24 h: █ online, · away, ░ before tracking">${presenceText(d.presence || [], d.first_seen, slots)}</span>
     ${portsCell(d)}
@@ -292,6 +485,11 @@ function rowHtml(d, i, slots) {
 
 function renderBoard() {
   const all = state.devices;
+  const nIgn = all.filter((d) => d.ignored).length;
+  const chip = $("#f-ignored");
+  chip.classList.toggle("hidden", !nIgn);
+  chip.textContent = `ignored ${nIgn}`;
+  if (!nIgn && state.filter === "ignored") { setFilter("all"); return; }
   const list = all.filter(matches).sort(SORTS[state.sort] || SORTS.status);
   state.visible = list;
   if (state.sel >= list.length) state.sel = list.length - 1;
@@ -304,7 +502,8 @@ function renderBoard() {
       ? "scanning for devices…"
       : "no devices yet. Press s to scan.";
   } else if (!list.length) {
-    empty.textContent = state.q ? `no host matches "${state.q}".` : "no hosts in this view right now.";
+    empty.textContent = state.q ? `no host matches "${state.q}".`
+      : state.filter === "ignored" ? "nothing ignored." : "no hosts in this view right now.";
   }
   empty.classList.toggle("hidden", list.length > 0);
 }
@@ -351,7 +550,13 @@ function renderSecurity() {
     return;
   }
   const TAG = { critical: "[CRIT]", high: "[HIGH]", medium: "[MED]" };
-  list.innerHTML = o.findings.map((f) => `
+  list.innerHTML = o.findings.map((f) => f.source === "guard" ? `
+    <div class="alert guard-alert">
+      <div><span class="tag ${f.severity}">${TAG[f.severity]}</span> <span class="t">${escapeHtml(f.title)}</span></div>
+      <div class="w">lan attack watch · <b>${escapeHtml(f.ip || "")}</b></div>
+      ${f.advice ? `<div class="adv">${escapeHtml(f.advice)}</div>` : ""}
+      ${f.kind === "arp_spoof" ? "" : `<div class="adv-act"><button type="button" class="guard-accept">this is expected, trust it</button></div>`}
+    </div>` : `
     <div class="alert" data-key="${escapeHtml(f.key)}" role="button" tabindex="0">
       <div><span class="tag ${f.severity}">${TAG[f.severity]}</span> <span class="t">${escapeHtml(f.title)}</span></div>
       <div class="w">on <b>${escapeHtml(f.name)}</b> ${escapeHtml(f.ip)}:${escapeHtml(f.port)}${f.online ? "" : " (away right now)"}</div>
@@ -367,6 +572,8 @@ const EV_GROUPS = {
   new_port: ["new_port", "closed_port"],
   internet: ["internet_down", "internet_up"],
   bluetooth: ["bt_new_device", "bt_crowd"],
+  security: ["gateway_mac_change", "gateway_mac_restored", "arp_spoof", "mac_multi_ip",
+             "dns_change", "ip_conflict", "mac_change", "audit_done"],
 };
 
 function eventParts(e, name) {
@@ -384,20 +591,37 @@ function eventParts(e, name) {
     case "bt_crowd": return ["!", "new", `<b>more phones nearby than usual</b> <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "internet_down": return ["↓", "down", `<b>internet</b> went down <span class="d">${escapeHtml(e.detail || "")}</span>`];
     case "internet_up": return ["↑", "up", `<b>internet</b> came back`];
+    case "gateway_mac_change": return ["!!", "crit", `<b>router MAC changed</b> <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "gateway_mac_restored": return ["✓", "up", `<b>router MAC</b> is back to normal`];
+    case "arp_spoof": return ["!!", "crit", `<b>router impersonation</b> <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "mac_multi_ip": return ["!", "port", `<b>shared MAC</b> ${escapeHtml(e.label || "")} <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "dns_change": return ["!", "port", `<b>DNS resolvers changed</b> <span class="d">${escapeHtml(e.detail || "")}</span>`];
+    case "audit_done": return ["✓", "ident", `<b>scheduled audit</b> finished <span class="d">${escapeHtml(e.detail || "")}</span>`];
     default: return ["*", "", `${n} ${escapeHtml(e.detail || "changed")}`];
   }
 }
 
-$("#act-filter").addEventListener("change", renderActivity);
+const LOG_KEY = "netaudit.logFilter";
+try { const v = localStorage.getItem(LOG_KEY); if (v && $(`#act-filter option[value="${v}"]`)) $("#act-filter").value = v; } catch (_) { /* private mode */ }
+$("#act-filter").addEventListener("change", () => {
+  try { localStorage.setItem(LOG_KEY, $("#act-filter").value); } catch (_) { /* private mode */ }
+  renderActivity();
+});
 
 function renderActivity() {
   const f = $("#act-filter").value;
-  const evs = state.events.filter((e) => f === "all" || e.type === f || (EV_GROUPS[f] || []).includes(e.type));
+  const isPresence = (e) => EV_GROUPS.presence.includes(e.type);
+  const evs = state.events.filter((e) => f === "all" || e.type === f
+    || (f === "changes" ? !isPresence(e) : (EV_GROUPS[f] || []).includes(e.type)));
+  const hidden = f === "changes" ? state.events.filter(isPresence).length : 0;
+  const foot = hidden
+    ? `<p class="log-foot">${plural(hidden, "join or leave", "joins and leaves")} hidden. <button type="button" class="linkbtn" data-show="presence">show them</button></p>`
+    : "";
   const list = $("#act-list");
   if (!evs.length) {
     list.innerHTML = `<p class="empty-msg">${state.events.length
       ? "nothing like that yet."
-      : "quiet so far. Joins, departures and newly opened ports appear here."}</p>`;
+      : "quiet so far. New devices, opened ports and security warnings appear here."}</p>` + foot;
     return;
   }
   list.innerHTML = evs.slice(0, 60).map((e) => {
@@ -408,12 +632,37 @@ function renderActivity() {
       <span class="ts" title="${escapeHtml(fmtTime(e.ts))}">${clock(e.ts)}</span>
       <span class="sym ${cls}">[${sym}]</span>
       <span class="msg">${msg}${ip}</span>
+      ${d && isPresence(e) && !d.quiet ? `<button type="button" class="ln-mute" data-mute="${escapeHtml(d.key)}" title="stop logging when ${escapeHtml(d.name)} comes and goes">mute</button>` : ""}
     </div>`;
-  }).join("");
+  }).join("") + foot;
 }
+
+$("#act-list").addEventListener("click", (e) => {
+  const mute = e.target.closest("[data-mute]");
+  if (mute) {
+    post(`/api/device/${encodeURIComponent(mute.dataset.mute)}/flags`, { quiet: true }).then(() => poll());
+    return;
+  }
+  const show = e.target.closest("[data-show]");
+  if (show) {
+    $("#act-filter").value = show.dataset.show;
+    $("#act-filter").dispatchEvent(new Event("change"));
+  }
+});
+
+$("#sec-list").addEventListener("click", (e) => {
+  if (!e.target.closest(".guard-accept")) return;
+  e.stopPropagation();
+  if (!confirm("Trust the router's current MAC and the shared MACs listed? Only do this if you know why they changed (new router, a VM host, a bridge).")) return;
+  post("/api/guard/accept").then((d) => {
+    if (d.error) alert(d.error);
+    poll();
+  });
+});
 
 ["#sec-list", "#act-list"].forEach((sel) => {
   $(sel).addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;   // inline actions handle themselves
     const row = e.target.closest("[data-key]");
     if (row) openDevice(row.dataset.key);
   });
@@ -512,6 +761,8 @@ function renderModal(d, fillInputs) {
     ).join("");
   }
   $("#md-wake").disabled = !d.mac;
+  $("#md-quiet").checked = !!d.quiet;
+  $("#md-ignore").checked = !!d.ignored;
 
   $("#md-status").innerHTML = d.online
     ? `<span class="up">● up</span> <span class="dim">last answered ${agoSpan(d.last_seen)}</span>`
@@ -624,6 +875,21 @@ function renderPorts(ports, ts, portsState) {
   $("#md-ports").innerHTML = head + ports.map(portRowHtml).join("");
 }
 
+function saveFlags(changes, msg) {
+  const key = modalKey;
+  $("#md-noise-msg").textContent = "saving…";
+  post(`/api/device/${encodeURIComponent(key)}/flags`, changes).then((d) => {
+    $("#md-noise-msg").textContent = d.error ? "[ERR] " + d.error : msg(d);
+    poll();
+  });
+}
+$("#md-quiet").addEventListener("change", (e) => saveFlags({ quiet: e.target.checked }, (d) =>
+  d.quiet ? "[OK] muted. Its comings and goings no longer reach the log or alerts."
+    : "[OK] unmuted."));
+$("#md-ignore").addEventListener("change", (e) => saveFlags({ ignore: e.target.checked }, (d) =>
+  d.ignore ? "[OK] ignored. Find it again under the ignored filter in hosts."
+    : "[OK] no longer ignored."));
+
 $("#md-save").addEventListener("click", () => {
   if (!modalKey) return;
   post("/api/device/" + encodeURIComponent(modalKey) + "/label", {
@@ -722,9 +988,14 @@ document.addEventListener("keydown", (e) => {
     if (e.key === "c") checkPorts();
     else if (e.key === "p") pingDevice();
     else if (e.key === "w") wakeDevice();
+    else if (e.key === "m" || e.key === "i") {
+      const box = $(e.key === "m" ? "#md-quiet" : "#md-ignore");
+      box.checked = !box.checked;
+      box.dispatchEvent(new Event("change"));
+    }
     return;
   }
-  const filters = ["all", "online", "offline", "new", "issues"];
+  const filters = ["all", "online", "offline", "new", "issues", "ignored"];
   switch (e.key) {
     case "/": e.preventDefault(); $("#dev-q").focus(); break;
     case "j": case "ArrowDown": if (e.key === "j" || e.target.closest(".hrow")) { e.preventDefault(); moveSel(1); } break;
@@ -738,9 +1009,12 @@ document.addEventListener("keydown", (e) => {
     case "s": sweepNow(); break;
     case "t": $("#st-run").click(); break;
     case "b": $("#bt-scan").click(); break;
+    case "r": window.open("/report", "_blank", "noopener"); break;
     case "?": toggleHelp(true); break;
     default:
-      if (/^[1-5]$/.test(e.key)) setFilter(filters[+e.key - 1]);
+      if (/^[1-6]$/.test(e.key) && (e.key !== "6" || !$("#f-ignored").classList.contains("hidden"))) {
+        setFilter(filters[+e.key - 1]);
+      }
   }
 });
 
@@ -1046,36 +1320,68 @@ function selectValue(sel, v) {
 
 function fillSettings(d) {
   const s = d.settings;
-  $("#set-live").checked = s.live;
+  Object.assign(sched, { live: s.live, useHours: s.use_hours, mask: s.scan_hours,
+    interval: s.interval, loaded: true });
   $("#set-alerts").checked = s.alerts;
+  $("#set-al-new").checked = s.alert_new;
+  $("#set-al-ports").checked = s.alert_ports;
+  $("#set-al-security").checked = s.alert_security;
+  $("#set-al-internet").checked = s.alert_internet;
+  $("#set-al-presence").checked = s.alert_presence;
   $("#set-ports").checked = s.auto_ports;
   $("#set-target").value = s.target;
   $("#set-target").placeholder = `auto (${d.auto_target})`;
-  selectValue("#set-interval", s.interval);
   selectValue("#set-port-hours", s.port_refresh_hours);
   selectValue("#set-forget", s.forget_randomized_days);
   $("#set-internet").checked = s.internet_watch;
   selectValue("#set-speed", s.speedtest_hours);
+  $("#set-guard").checked = s.guard;
+  selectValue("#set-audit", s.audit_hours);
+  $("#set-audit-scripts").checked = s.audit_scripts;
+  $("#set-webhook").value = s.webhook_url;
+  const pl = d.push_last;
+  $("#set-webhook-state").textContent = !s.webhook_url || !pl ? ""
+    : pl.error ? `[ERR] last push ${ago(pl.ts)} failed: ${pl.error}`
+      : `[OK] last push ${ago(pl.ts)} delivered ${plural(pl.count, "alert", "alerts")}`;
+  $("#set-webhook-state").style.color = pl && pl.error ? "var(--red)" : "";
+  renderSchedule();
 }
 
 $("#set-form").addEventListener("submit", (e) => {
   e.preventDefault();
   $("#set-msg").textContent = "saving…";
   post("/api/settings", {
-    live: $("#set-live").checked,
     alerts: $("#set-alerts").checked,
+    alert_new: $("#set-al-new").checked,
+    alert_ports: $("#set-al-ports").checked,
+    alert_security: $("#set-al-security").checked,
+    alert_internet: $("#set-al-internet").checked,
+    alert_presence: $("#set-al-presence").checked,
     auto_ports: $("#set-ports").checked,
     target: $("#set-target").value.trim(),
-    interval: $("#set-interval").value,
     port_refresh_hours: $("#set-port-hours").value,
     forget_randomized_days: $("#set-forget").value,
     internet_watch: $("#set-internet").checked,
     speedtest_hours: $("#set-speed").value,
+    guard: $("#set-guard").checked,
+    audit_hours: $("#set-audit").value,
+    audit_scripts: $("#set-audit-scripts").checked,
+    webhook_url: $("#set-webhook").value.trim(),
   }).then((d) => {
     if (d.error) { $("#set-msg").textContent = "[ERR] " + d.error; return; }
     fillSettings(d);
     $("#set-msg").textContent = "[OK] config saved.";
     poll();
+  });
+});
+
+$("#settings-tool").addEventListener("toggle", (e) => { if (e.target.open) loadSettings(); });
+
+$("#set-webhook-test").addEventListener("click", () => {
+  const url = $("#set-webhook").value.trim();
+  $("#set-msg").textContent = "sending a test alert…";
+  post("/api/push/test", { url }).then((d) => {
+    $("#set-msg").textContent = d.error ? "[ERR] " + d.error : "[OK] test alert sent. Check your phone.";
   });
 });
 

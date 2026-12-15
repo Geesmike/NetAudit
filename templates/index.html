@@ -26,7 +26,7 @@
 
   <!-- Hero: a prompt, the network's name, and the status in one sentence -->
   <section class="hero">
-    <p class="prompt"><span class="p-user">{{ user }}@netaudit</span>:<span class="p-path">~</span>$ <span class="p-cmd">watch --live</span><span class="cursor" aria-hidden="true"></span></p>
+    <p class="prompt"><span class="p-user">{{ user }}@netaudit</span>:<span class="p-path">~</span>$ <span class="p-cmd" id="p-cmd">watch --live</span><span class="cursor" aria-hidden="true"></span></p>
     <h1 class="ssid" id="net-ssid">your network</h1>
     <p class="summary" id="summary-line">scanning for devices…</p>
     <dl class="facts">
@@ -36,6 +36,43 @@
       <div><dt>isp</dt><dd id="net-isp">…</dd></div>
       <div><dt>dns</dt><dd id="net-dns">…</dd></div>
     </dl>
+
+    <!-- When netaudit scans on its own. "Scan now" (s) always works. -->
+    <div class="scanctl" id="scanctl">
+      <div class="sc-row">
+        <div class="modes" id="sc-modes" role="radiogroup" aria-label="When to scan on its own">
+          <button type="button" role="radio" data-mode="watch" aria-checked="false">all day</button>
+          <button type="button" role="radio" data-mode="hours" aria-checked="false">set hours</button>
+          <button type="button" role="radio" data-mode="manual" aria-checked="false">only when I ask</button>
+        </div>
+        <label class="sort sc-every" id="sc-every-wrap">every
+          <select id="sc-interval" aria-label="Time between scans">
+            <option value="60">1 min</option>
+            <option value="120">2 min</option>
+            <option value="300">5 min</option>
+            <option value="600">10 min</option>
+            <option value="900">15 min</option>
+            <option value="1800">30 min</option>
+            <option value="3600">hour</option>
+          </select>
+        </label>
+        <span class="sc-pause" id="sc-pause">
+          <button type="button" data-pause="60">pause 1 h</button>
+          <button type="button" data-pause="480">pause 8 h</button>
+        </span>
+        <button type="button" class="hidden" id="sc-resume">resume</button>
+      </div>
+      <div class="hourbar hidden" id="hourbar">
+        <div class="hb-cells" id="hb-cells" role="group" aria-label="Scan hours: click or drag to switch hours on and off"></div>
+        <div class="hb-axis" aria-hidden="true"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+        <p class="hb-presets">preset
+          <button type="button" class="linkbtn" data-hours="7-24">waking hours</button>
+          <button type="button" class="linkbtn" data-hours="9-18">work hours</button>
+          <button type="button" class="linkbtn" data-hours="0-24">every hour</button>
+        </p>
+      </div>
+      <p class="sc-state" id="sc-state" role="status"></p>
+    </div>
   </section>
 
   <!-- Hosts: an htop-style table with 24 h presence bars -->
@@ -51,6 +88,7 @@
         <button type="button" data-f="offline" aria-pressed="false">away</button>
         <button type="button" data-f="new" aria-pressed="false">new</button>
         <button type="button" data-f="issues" aria-pressed="false">risky</button>
+        <button type="button" data-f="ignored" aria-pressed="false" class="hidden" id="f-ignored">ignored</button>
       </div>
       <label class="sort">sort
         <select id="dev-sort" aria-label="Sort by">
@@ -62,6 +100,7 @@
         </select>
       </label>
       <a class="cmdlink" href="/api/devices.csv" download>export csv</a>
+      <a class="cmdlink page" href="/report" target="_blank" rel="noopener"><kbd>r</kbd> report</a>
     </div>
     <div class="thead" aria-hidden="true">
       <span>state</span><span>name</span><span class="c-ip">ip</span>
@@ -69,7 +108,7 @@
     </div>
     <div class="tbody" id="dev-grid"></div>
     <p class="empty-msg hidden" id="dev-empty"></p>
-    <p class="legend"><span class="g">█</span> online <span class="d">·</span> away <span class="u">░</span> before tracking started</p>
+    <p class="legend"><span class="g">█</span> online <span class="d">·</span> away <span class="u">░</span> before tracking started <span class="q">~</span> joins and leaves muted</p>
   </section>
 
   <div class="split">
@@ -84,13 +123,15 @@
       <p class="pane-sub">
         <label class="sort">show
           <select id="act-filter" aria-label="Show log entries">
+            <option value="changes">changes that matter</option>
             <option value="all">everything</option>
             <option value="new_device">new devices</option>
-            <option value="presence">joins and leaves</option>
+            <option value="presence">joins and leaves only</option>
             <option value="new_port">port changes</option>
             <option value="identity">address changes</option>
             <option value="internet">internet outages</option>
             <option value="bluetooth">bluetooth</option>
+            <option value="security">security watch</option>
           </select>
         </label>
       </p>
@@ -255,25 +296,26 @@
       <summary><span class="ps">$</span> netaudit config <span class="dim" id="set-state"></span></summary>
       <div class="cmd-body">
         <form id="set-form">
+          <p class="dim cfg-note">When to scan is set at the top of the page.</p>
+          <h3 class="cfg-h"># alerts</h3>
           <div class="row opts">
-            <label class="check"><input type="checkbox" id="set-live"> keep watching the network in the background</label>
-            <label class="check"><input type="checkbox" id="set-alerts"> desktop alerts <span class="dim" id="set-notify-hint"></span></label>
+            <label class="check"><input type="checkbox" id="set-alerts"> show desktop alerts <span class="dim" id="set-notify-hint"></span></label>
           </div>
+          <p class="cfg-q">alert me about <span class="dim">(everything still goes in the log)</span></p>
+          <div class="row opts">
+            <label class="check"><input type="checkbox" id="set-al-new"> new devices</label>
+            <label class="check"><input type="checkbox" id="set-al-ports"> ports opening or closing</label>
+            <label class="check"><input type="checkbox" id="set-al-security"> security warnings</label>
+            <label class="check"><input type="checkbox" id="set-al-internet"> internet outages</label>
+            <label class="check"><input type="checkbox" id="set-al-presence"> devices joining and leaving <span class="dim">(noisy)</span></label>
+          </div>
+          <h3 class="cfg-h"># network</h3>
           <div class="row">
             <label>network to watch
               <input type="text" id="set-target" placeholder="auto">
             </label>
-            <label>sweep every
-              <select id="set-interval">
-                <option value="60">1 min</option>
-                <option value="120">2 min</option>
-                <option value="300">5 min</option>
-                <option value="600">10 min</option>
-                <option value="900">15 min</option>
-                <option value="1800">30 min</option>
-              </select>
-            </label>
           </div>
+          <h3 class="cfg-h"># background checks</h3>
           <div class="row opts">
             <label class="check"><input type="checkbox" id="set-ports"> re-check open ports in the background <span class="dim">(one device per sweep)</span></label>
           </div>
@@ -308,6 +350,31 @@
                 <option value="168">every week</option>
               </select>
             </label>
+          </div>
+          <h3 class="cfg-h"># security</h3>
+          <div class="row opts">
+            <label class="check"><input type="checkbox" id="set-guard"> watch for ARP spoofing and router/DNS changes <span class="dim">(passive, stays local)</span></label>
+          </div>
+          <div class="row">
+            <label>run a full audit automatically
+              <select id="set-audit">
+                <option value="0">never</option>
+                <option value="6">every 6 hours</option>
+                <option value="24">every day</option>
+                <option value="168">every week</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="set-audit-scripts"> include TLS, SMB and SSH checks <span class="dim">(slower, more connections)</span></label>
+          </div>
+          <h3 class="cfg-h"># phone</h3>
+          <div class="row">
+            <label>send alerts to your phone <span class="dim">(ntfy, Discord, Slack or any JSON webhook; leaves your network unless it's local)</span>
+              <input type="url" id="set-webhook" placeholder="off, e.g. https://ntfy.sh/your-secret-topic">
+            </label>
+          </div>
+          <div class="row opts">
+            <button type="button" id="set-webhook-test">send test alert</button>
+            <span class="dim" id="set-webhook-state" role="status"></span>
           </div>
           <div class="actions">
             <button type="submit" id="set-save" class="primary">save config</button>
@@ -349,6 +416,15 @@
         <span id="md-ping-out"></span>
       </div>
 
+      <div class="md-noise">
+        <h3># noise</h3>
+        <label class="check"><input type="checkbox" id="md-quiet"> <span><kbd>m</kbd> mute joins and leaves
+          <span class="dim">no log lines or alerts when it comes and goes</span></span></label>
+        <label class="check"><input type="checkbox" id="md-ignore"> <span><kbd>i</kbd> ignore this device
+          <span class="dim">hidden from hosts, no alerts, no background port checks, not graded</span></span></label>
+        <p class="dim status-msg" id="md-noise-msg" role="status"></p>
+      </div>
+
       <div class="md-ports" id="md-ports"></div>
       <div class="md-events" id="md-events"></div>
 
@@ -375,8 +451,10 @@
         <dt><kbd>s</kbd></dt><dd>scan the network now</dd>
         <dt><kbd>t</kbd></dt><dd>test internet speed</dd>
         <dt><kbd>b</kbd></dt><dd>listen for bluetooth devices now</dd>
-        <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>show all / up / away / new / risky</dd>
+        <dt><kbd>r</kbd></dt><dd>open the security report</dd>
+        <dt><kbd>1</kbd>–<kbd>6</kbd></dt><dd>show all / up / away / new / risky / ignored</dd>
         <dt><kbd>c</kbd> <kbd>p</kbd> <kbd>w</kbd></dt><dd>in the inspector: check ports, ping, wake</dd>
+        <dt><kbd>m</kbd> <kbd>i</kbd></dt><dd>in the inspector: mute joins and leaves, ignore</dd>
         <dt><kbd>esc</kbd></dt><dd>close</dd>
         <dt><kbd>?</kbd></dt><dd>this help</dd>
       </dl>

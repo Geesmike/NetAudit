@@ -14,6 +14,9 @@ log (data/monitor_events.json), and folds each network sweep into them:
   * a port scan finds ports opened / closed  -> "new_port" / "closed_port" (devices.py)
   * a Bluetooth device or crowd shows up     -> "bt_new_device" / "bt_crowd" (bluetooth.py)
   * the internet connection fails / recovers -> "internet_down" / "internet_up" (nettools.py)
+  * router MAC / ARP / DNS tampering signs   -> "gateway_mac_change", "arp_spoof",
+                                                "mac_multi_ip", "dns_change" (guard.py)
+  * a scheduled full audit finishes          -> "audit_done" (app.py)
 
 Identity is keyed by MAC when available (stable across DHCP), else by IP.
 Each device also keeps presence sessions ([start, end] pairs, last 7 days) so
@@ -33,6 +36,7 @@ import threading
 import time
 
 import scanner
+import settings
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 KNOWN_FILE = os.path.join(DATA_DIR, "known_devices.json")
@@ -101,6 +105,7 @@ def save_events(events: list[dict]) -> None:
 
 
 def add_events(new_events: list[dict]) -> None:
+    new_events = filter_events(new_events)
     if not new_events:
         return
     with STORE_LOCK:
@@ -268,6 +273,7 @@ def merge_sweep(devices: list[dict], target: str, *, authoritative: bool,
                     record("device_offline", k, entry, "went offline")
         _trim_sessions(entry, now)
 
+    events = filter_events(events)
     known["devices"] = kmap
     known["updated"] = now
     if not seeded:
@@ -291,6 +297,59 @@ def baseline_time(known: dict) -> float | None:
     return min(firsts) + 600 if firsts else None
 
 
+# Optional batch filter (devices.filter_events registers itself): drops events
+# of devices the user muted or ignored before they are logged or alerted.
+EVENT_FILTER = None
+
+
+def filter_events(events: list[dict]) -> list[dict]:
+    if not events or EVENT_FILTER is None:
+        return events
+    try:
+        return EVENT_FILTER(events)
+    except Exception:  # noqa: BLE001 - a broken filter must not lose events
+        return events
+
+
+# Which alert switch in settings each event type answers to.
+ALERT_CATEGORY = {
+    "new_device": "alert_new", "bt_new_device": "alert_new",
+    "new_port": "alert_ports", "closed_port": "alert_ports", "audit_done": "alert_ports",
+    "device_online": "alert_presence", "device_offline": "alert_presence",
+    "ip_change": "alert_presence",
+    "mac_change": "alert_security", "ip_conflict": "alert_security",
+    "gateway_mac_change": "alert_security", "gateway_mac_restored": "alert_security",
+    "arp_spoof": "alert_security", "mac_multi_ip": "alert_security",
+    "dns_change": "alert_security", "bt_crowd": "alert_security",
+    "internet_down": "alert_internet", "internet_up": "alert_internet",
+}
+
+
+def alertable(events: list[dict], s: dict | None = None) -> list[dict]:
+    """The events whose category the user wants alerts for."""
+    s = s or settings.load()
+    return [e for e in events if s.get(ALERT_CATEGORY.get(e.get("type"), ""), True)]
+
+
+# Extra alert sinks (push.dispatch registers itself at app start-up). Each is
+# called with every batch, whether or not desktop alerts are on.
+SINKS: list = []
+
+
+def dispatch(events: list[dict], desktop: bool = True) -> None:
+    """Send a batch of change events to the desktop (if `desktop`) and every sink."""
+    events = alertable(filter_events(events))
+    if not events:
+        return
+    if desktop:
+        notify_events(events)
+    for sink in SINKS:
+        try:
+            sink(events)
+        except Exception:  # noqa: BLE001 - an alert channel must never break a sweep
+            pass
+
+
 def notify_events(events: list[dict]) -> None:
     """Fire desktop notifications for a batch of change events."""
     new_devs = [e for e in events if e["type"] == "new_device"]
@@ -309,6 +368,11 @@ def notify_events(events: list[dict]) -> None:
         "new_port": "⚠ New open port",
         "mac_change": "⚠ MAC address changed",
         "ip_conflict": "⚠ Possible IP conflict or spoofing",
+        "gateway_mac_change": "⚠ Router MAC changed: possible man-in-the-middle",
+        "arp_spoof": "⚠ A host is impersonating your router",
+        "mac_multi_ip": "One MAC answers for several addresses",
+        "dns_change": "⚠ DNS resolvers changed",
+        "audit_done": "Scheduled audit finished",
         "bt_new_device": "New Bluetooth device nearby",
         "bt_crowd": "More phones nearby than usual",
         "internet_down": "Internet connection lost",
@@ -317,6 +381,8 @@ def notify_events(events: list[dict]) -> None:
         "device_online": "Device back online",
     }
     urgencies = {"new_port": "critical", "mac_change": "critical", "ip_conflict": "critical",
+                 "gateway_mac_change": "critical", "arp_spoof": "critical",
+                 "mac_multi_ip": "normal", "dns_change": "critical", "audit_done": "low",
                  "internet_down": "critical", "internet_up": "low",
                  "bt_new_device": "critical", "bt_crowd": "critical",
                  "device_offline": "normal", "device_online": "low"}

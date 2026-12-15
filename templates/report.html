@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>netaudit report · {{ fmt_time(r.generated) }}</title>
+  <style>
+    @font-face { font-family: "JetBrains Mono"; src: url("{{ url_for('static', filename='fonts/JetBrainsMono-wght.ttf') }}") format("truetype"); font-weight: 100 800; }
+    @font-face { font-family: "Departure Mono"; src: url("{{ url_for('static', filename='fonts/DepartureMono-Regular.woff2') }}") format("woff2"); }
+    :root { --bg: #000; --fg: #d0d0d0; --dim: #7a7a7a; --line: #262626; --green: #5fd75f; --amber: #ffaf00;
+            --red: #ff5f5f; --magenta: #d787ff; --cyan: #5fd7ff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.55 "JetBrains Mono", ui-monospace, monospace; }
+    main { max-width: 1000px; margin: 0 auto; padding: 32px 24px 64px; }
+    h1 { font: 34px/1.1 "Departure Mono", monospace; margin: 4px 0 6px; color: #fff; }
+    h2 { font-size: 13px; text-transform: lowercase; color: var(--cyan); margin: 34px 0 10px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+    h2::before { content: "# "; color: var(--dim); }
+    h3 { font-size: 13px; margin: 16px 0 4px; color: #fff; }
+    p { margin: 4px 0; }
+    .dim { color: var(--dim); }
+    .prompt { color: var(--dim); }
+    .prompt b { color: var(--green); font-weight: 400; }
+    .top { display: flex; gap: 32px; align-items: center; flex-wrap: wrap; }
+    .grade { font: 72px/1 "Departure Mono", monospace; width: 96px; text-align: center; border: 1px solid var(--line); padding: 10px 0; }
+    .grade-A { color: var(--green); } .grade-B { color: var(--cyan); } .grade-C { color: var(--amber); }
+    .grade-D, .grade-F { color: var(--red); }
+    dl.kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 24px; margin: 0; flex: 1; }
+    dl.kv dt { color: var(--dim); font-size: 11px; }
+    dl.kv dd { margin: 0; font-size: 18px; color: #fff; }
+    .critical { color: var(--red); } .high { color: #ff8700; } .medium { color: var(--amber); }
+    .low { color: var(--cyan); } .info { color: var(--dim); }
+    .tag { display: inline-block; min-width: 58px; }
+    ol.actions { padding-left: 0; list-style: none; counter-reset: a; margin: 0; }
+    ol.actions li { counter-increment: a; padding: 8px 0 8px 36px; border-bottom: 1px dashed var(--line); position: relative; break-inside: avoid; }
+    ol.actions li::before { content: counter(a, decimal-leading-zero); position: absolute; left: 0; color: var(--dim); }
+    .where { color: var(--dim); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; color: var(--dim); font-weight: 400; font-size: 11px; border-bottom: 1px solid var(--line); padding: 4px 8px 4px 0; }
+    td { padding: 4px 8px 4px 0; vertical-align: top; border-bottom: 1px solid #111; }
+    .ok { color: var(--green); } .warn { color: var(--amber); } .bad { color: var(--red); }
+    .cat { break-inside: avoid; }
+    .pill { color: var(--magenta); }
+    .toolbar { margin-top: 14px; display: flex; gap: 10px; }
+    .toolbar a, .toolbar button { font: inherit; color: var(--cyan); background: none; border: 1px solid var(--line); padding: 4px 10px; cursor: pointer; text-decoration: none; }
+    .toolbar a:hover, .toolbar button:hover { border-color: var(--cyan); }
+    @media print {
+      :root { --bg: #fff; --fg: #111; --dim: #666; --line: #bbb; --cyan: #005f87; --green: #00875f; --amber: #af5f00; --red: #c00; --magenta: #87008f; }
+      h1, dl.kv dd, h3 { color: #000; }
+      .toolbar { display: none; }
+      main { padding: 0; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <p class="prompt"><b>netaudit</b>:~$ report --network {{ r.network.target or "?" }}</p>
+  <h1>network security report</h1>
+  <p class="dim">generated {{ fmt_time(r.generated) }} · gateway {{ r.network.gateway or "unknown" }} · dns {{ (r.network.dns or []) | join(", ") or "unknown" }}</p>
+  <div class="toolbar">
+    <button type="button" onclick="window.print()">print / save pdf</button>
+    {% if not r.router %}<a href="?router=1">include router check</a>{% endif %}
+    <a href="/api/report{% if r.router %}?router=1{% endif %}" download="netaudit-report.json">download json</a>
+    <a href="/">back to dashboard</a>
+  </div>
+
+  <h2>summary</h2>
+  <div class="top">
+    <div class="grade grade-{{ r.grade }}" title="security grade">{{ r.grade }}</div>
+    <dl class="kv">
+      <div><dt>score</dt><dd>{{ r.score }}/100</dd></div>
+      <div><dt>devices</dt><dd>{{ r.hygiene.total }} <span class="dim" style="font-size:12px">({{ r.hygiene.online }} up)</span></dd></div>
+      <div><dt>open ports</dt><dd>{{ r.open_ports }}</dd></div>
+      <div><dt>known vulns</dt><dd>{{ r.cves }}</dd></div>
+      <div><dt>critical</dt><dd class="critical">{{ r.by_severity.critical }}</dd></div>
+      <div><dt>high</dt><dd class="high">{{ r.by_severity.high }}</dd></div>
+      <div><dt>medium</dt><dd class="medium">{{ r.by_severity.medium }}</dd></div>
+      <div><dt>lan attack watch</dt><dd class="{{ 'bad' if r.guard.findings|selectattr('severity','equalto','critical')|list else 'ok' }}">{{ 'ALERT' if r.guard.findings|selectattr('severity','equalto','critical')|list else 'clear' }}</dd></div>
+    </dl>
+  </div>
+
+  <h2>action plan</h2>
+  {% if r.actions %}
+  <ol class="actions">
+    {% for a in r.actions %}
+    <li><span class="tag {{ a.severity }}">[{{ a.severity|upper }}]</span> <b>{{ a.title }}</b>
+      {% if a.where %}<div class="where">on {{ a.where[:8] | join(" · ") }}{% if a.where|length > 8 %} · +{{ a.where|length - 8 }} more{% endif %}</div>{% endif %}
+      {% if a.why %}<div>{{ a.why }}</div>{% endif %}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="ok">[OK] nothing to fix right now.</p>
+  {% endif %}
+
+  <h2>lan attack watch</h2>
+  <table>
+    <tr><th>check</th><th>state</th><th>detail</th></tr>
+    <tr><td>router MAC pinned</td>
+      <td class="{{ 'bad' if r.guard.pending else 'ok' }}">{{ 'CHANGED' if r.guard.pending else ('ok' if r.guard.gateway_mac else 'not yet') }}</td>
+      <td>{{ r.guard.gateway_mac or "–" }}{% if r.guard.pending %} → <span class="bad">{{ r.guard.pending }}</span>{% endif %}
+        {% if r.guard.pinned_since %}<span class="dim"> since {{ fmt_time(r.guard.pinned_since) }}</span>{% endif %}</td></tr>
+    <tr><td>router impersonation</td>
+      <td class="{{ 'bad' if r.guard.spoof else 'ok' }}">{{ 'DETECTED' if r.guard.spoof else 'none' }}</td>
+      <td>{% if r.guard.spoof %}{{ r.guard.spoof.ips | join(", ") }} use {{ r.guard.spoof.mac }}{% else %}–{% endif %}</td></tr>
+    <tr><td>shared MACs</td>
+      <td class="{{ 'warn' if r.guard.multi else 'ok' }}">{{ r.guard.multi|length }}</td>
+      <td>{% for mac, ips in r.guard.multi.items() %}{{ mac }}: {{ ips | join(", ") }}<br>{% else %}–{% endfor %}</td></tr>
+    <tr><td>dns resolvers</td><td class="ok">pinned</td><td>{{ r.guard.dns | join(", ") or "–" }}</td></tr>
+    {% if r.guard.proxy %}<tr><td>range extender</td><td class="dim">seen</td><td>{{ r.guard.proxy }} answers for most devices (MAC-NAT), so spoof checks skip it</td></tr>{% endif %}
+  </table>
+
+  <h2>service exposure</h2>
+  {% if r.exposure %}
+  {% for c in r.exposure %}
+  <div class="cat">
+    <h3>{{ c.label }} <span class="dim">· {{ c.device_count }} device{{ '' if c.device_count == 1 else 's' }}</span></h3>
+    <p class="dim">{{ c.advice }}</p>
+    <table>
+      <tr><th style="width:24%">service</th><th>devices</th></tr>
+      {% for s in c.services %}
+      <tr><td class="{{ 'medium' if s.risky else '' }}">{{ s.service }} <span class="dim">:{{ s.port }}</span></td>
+        <td>{% for d in s.devices %}{{ d.name }} <span class="dim">{{ d.ip }}</span>{% if not loop.last %} · {% endif %}{% endfor %}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endfor %}
+  {% else %}
+  <p class="dim">No notable services seen yet. Port data fills in as devices are checked.</p>
+  {% endif %}
+
+  <h2>findings</h2>
+  {% if r.findings %}
+  <table>
+    <tr><th>sev</th><th>issue</th><th>device</th></tr>
+    {% for f in r.findings %}
+    <tr><td class="{{ f.severity }}">{{ f.severity }}</td><td>{{ f.title }}</td>
+      <td>{{ f.name }} <span class="dim">{{ f.ip }}{% if f.port %}:{{ f.port }}{% endif %}</span></td></tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="ok">[OK] no medium or worse findings.</p>
+  {% endif %}
+
+  <h2>device hygiene</h2>
+  <dl class="kv">
+    <div><dt>labelled</dt><dd>{{ r.hygiene.labelled_pct }}%</dd></div>
+    <div><dt>unknown kind</dt><dd class="{{ 'warn' if r.hygiene.unknown else '' }}">{{ r.hygiene.unknown|length }}</dd></div>
+    <div><dt>new this week</dt><dd class="pill">{{ r.hygiene.new_week|length }}</dd></div>
+    <div><dt>private macs</dt><dd>{{ r.hygiene.randomized }}</dd></div>
+    <div><dt>never port-checked</dt><dd>{{ r.hygiene.never_scanned|length }}</dd></div>
+    <div><dt>stale port data</dt><dd>{{ r.hygiene.stale_ports }}</dd></div>
+  </dl>
+  {% if r.hygiene.unknown %}
+  <h3>unknown devices</h3>
+  <table><tr><th>name</th><th>ip</th><th>maker</th></tr>
+    {% for d in r.hygiene.unknown %}<tr><td>{{ d.name }}</td><td>{{ d.ip }}</td><td class="dim">{{ d.vendor or "?" }}</td></tr>{% endfor %}
+  </table>
+  {% endif %}
+  {% if r.hygiene.new_week %}
+  <h3>joined this week</h3>
+  <table><tr><th>name</th><th>ip</th><th>maker</th></tr>
+    {% for d in r.hygiene.new_week %}<tr><td class="pill">{{ d.name }}</td><td>{{ d.ip }}</td><td class="dim">{{ d.vendor or "?" }}</td></tr>{% endfor %}
+  </table>
+  {% endif %}
+
+  {% if r.router %}
+  <h2>router</h2>
+  {% if r.router.error %}<p class="bad">[ERR] {{ r.router.error }}</p>{% else %}
+  <p>UPnP port mapping: <span class="{{ 'warn' if r.router.igd else 'ok' }}">{{ 'on' if r.router.igd else 'off / not found' }}</span>
+     · WAN address {{ r.router.external_ip or "unknown" }} · {{ r.router.mappings|length }} forward{{ '' if r.router.mappings|length == 1 else 's' }}</p>
+  {% for f in r.router.findings %}<p><span class="{{ f.severity }}">[{{ f.severity|upper }}]</span> {{ f.title }}</p>{% endfor %}
+  {% endif %}
+  {% endif %}
+
+  <h2>security events · last 7 days</h2>
+  {% if r.events_week %}
+  <p class="dim">{% for t, n in r.event_counts.items() %}{{ t }} ×{{ n }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <table>
+    <tr><th style="width:20%">when</th><th style="width:18%">event</th><th>detail</th></tr>
+    {% for e in r.events_week[:40] %}
+    <tr><td class="dim">{{ fmt_time(e.ts) }}</td><td>{{ e.type }}</td><td>{{ e.label }}{% if e.detail %} <span class="dim">{{ e.detail }}</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="ok">[OK] no security events this week.</p>
+  {% endif %}
+
+  <h2>internet</h2>
+  {% if r.internet.watching %}
+  <p>{{ r.internet.outages_week }} outage{{ '' if r.internet.outages_week == 1 else 's' }} this week ·
+     {{ (r.internet.downtime_week_s / 60) | round(1) }} min down ·
+     {{ (r.internet.availability_week * 100) | round(2) }}% available</p>
+  {% else %}
+  <p class="dim">Outage logging is off (turn on "log internet outages" in config).</p>
+  {% endif %}
+
+  <h2>full audits</h2>
+  {% if r.audits %}
+  <table>
+    <tr><th>when</th><th>target</th><th>hosts</th><th>ports</th><th>crit/high</th></tr>
+    {% for a in r.audits %}
+    <tr><td class="dim">{{ fmt_time(a.saved_at) }}</td><td>{{ a.target }}</td>
+      <td>{{ a.summary.hosts if a.summary else "?" }}</td><td>{{ a.summary.open_ports if a.summary else "?" }}</td>
+      <td>{% if a.summary %}<span class="critical">{{ a.summary.by_severity.critical }}</span>/<span class="high">{{ a.summary.by_severity.high }}</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="dim">No full audits saved yet. Run one, or schedule them in config.</p>
+  {% endif %}
+
+  <p class="dim" style="margin-top:40px">netaudit is defensive only: it reports problems and never attacks.</p>
+</main>
+</body>
+</html>

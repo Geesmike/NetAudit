@@ -227,17 +227,17 @@ class TestLanId(unittest.TestCase):
             lanid.parse_message(junk)
 
     def test_upnp_description(self):
-        xml = ("<root><device><friendlyName>eero</friendlyName>"
-               "<manufacturer>eero inc.</manufacturer><modelName>Orbi RBR50</modelName>"
+        xml = ("<root><device><friendlyName>Orbi</friendlyName>"
+               "<manufacturer>NETGEAR</manufacturer><modelName>Orbi RBR50</modelName>"
                "</device></root>")
         d = lanid.parse_description(xml)
         self.assertEqual((d["name"], d["manufacturer"], d["model"]),
-                         ("eero", "eero inc.", "Orbi RBR50"))
+                         ("Orbi", "NETGEAR", "Orbi RBR50"))
 
 
 class TestScannerHelpers(unittest.TestCase):
     def test_in_target(self):
-        self.assertTrue(scanner.in_target("192.168.1.0/22", "192.168.6.9"))
+        self.assertTrue(scanner.in_target("10.0.4.0/22", "10.0.6.9"))
         self.assertFalse(scanner.in_target("192.168.1.0/24", "192.168.5.9"))
         self.assertTrue(scanner.in_target("192.168.1.1-50", "192.168.1.50"))
         self.assertFalse(scanner.in_target("192.168.1.1-50", "192.168.1.51"))

@@ -14,8 +14,10 @@ import storage  # noqa: E402
 def isolate(tmp):
     """Point every data store at a temp dir."""
     import bluetooth
+    import guard
     import nettools
     import settings
+    guard.STATE_FILE = os.path.join(tmp, "guard.json")
     bluetooth.STORE_FILE = os.path.join(tmp, "bluetooth.json")
     nettools.LOG_FILE = os.path.join(tmp, "internet_log.json")
     monitor.DATA_DIR = tmp
@@ -60,7 +62,7 @@ class TestDevices(unittest.TestCase):
         self.assertEqual(d["vendor"], "Raspberry Pi")
 
     def test_enrich_auto_name_and_type(self):
-        d = devices.enrich({"ip": "192.168.1.1", "mac": "00:11:22:33:44:01",
+        d = devices.enrich({"ip": "192.168.1.1", "mac": "dc:a6:32:33:44:01",
                             "hostname": "_gateway", "ports": [{"port": 53}]},
                            gateway="192.168.1.1")
         self.assertEqual(d["type"], "router")

@@ -17,6 +17,10 @@ dashboard never shows stale data:
     5. ports        refresh ONE device's open ports whose data is oldest /
                     older than `port_refresh_hours`, raising "new_port" /
                     "closed_port" events, and read its web pages + TLS certs
+    5b. guard       ARP-poisoning / router-MAC / DNS-change watch over the
+                    neighbour table the sweep just refreshed (guard.py)
+    5c. audit       opt-in (`audit_hours`): a full -sV + CVE audit saved to
+                    history, so scan diffs build up on their own
     6. internet     opt-in: log outages (`internet_watch`) and run scheduled
                     speed tests (`speedtest_hours`). These are the only steps
                     that leave the LAN, and both are off by default.
@@ -32,6 +36,7 @@ import time
 
 import bluetooth
 import devices
+import guard
 import lanid
 import monitor
 import nettools
@@ -58,9 +63,50 @@ def ingest(found: list[dict], target: str, *, authoritative: bool,
         devices.rekey(old, new)
     if alerts is None:
         alerts = settings.load()["alerts"]
-    if seeded and events and alerts:
-        monitor.notify_events(events)
+    if seeded and events:
+        monitor.dispatch(events, alerts)
     return events
+
+
+def hour_on(mask: int, hour: int) -> bool:
+    return bool(mask >> hour & 1)
+
+
+def sweep_window(s: dict, now: float | None = None) -> tuple[bool, float | None, str]:
+    """
+    May an AUTOMATIC scan run now? (ok, resume_at, why not). "Scan now" ignores
+    this: the user asked. Pausing wins over the hours; hours are local time.
+    """
+    now = now or time.time()
+    if s.get("paused_until", 0) > now:
+        return False, float(s["paused_until"]), "paused"
+    if not s.get("use_hours"):
+        return True, None, ""
+    mask = s.get("scan_hours", 0)
+    if not mask:
+        return False, None, "no scan hours selected"
+    lt = time.localtime(now)
+    if hour_on(mask, lt.tm_hour):
+        return True, None, ""
+    hour_start = now - lt.tm_min * 60 - lt.tm_sec
+    for i in range(1, 25):
+        if hour_on(mask, (lt.tm_hour + i) % 24):
+            return False, hour_start + i * 3600, "outside scan hours"
+    return False, None, "no scan hours selected"
+
+
+def audit_due(s: dict, last: float = 0, now: float | None = None) -> bool:
+    """A scheduled full audit is due when `audit_hours` have passed since the last one."""
+    if not s["audit_hours"]:
+        return False
+    return (now or time.time()) - (last or 0) >= s["audit_hours"] * 3600
+
+
+def last_audit_time(target: str) -> float:
+    """When the newest saved full scan of `target` finished (0 = never)."""
+    import storage
+    return max((r.get("saved_at") or 0 for r in storage.list_scans()
+                if r.get("target") == target), default=0)
 
 
 def speedtest_due(s: dict, last_attempt: float = 0, now: float | None = None) -> bool:
@@ -75,8 +121,15 @@ def speedtest_due(s: dict, last_attempt: float = 0, now: float | None = None) ->
 class LiveEngine:
     """Background sweep loop. One instance per app."""
 
-    def __init__(self, target_resolver=None):
+    def __init__(self, target_resolver=None, audit_runner=None, gateway_resolver=None):
         self._resolve = target_resolver or (lambda: "")
+        # Runs one full audit of a target (app.py saves it to history).
+        self._audit = audit_runner
+        self._gateway = gateway_resolver or nettools.default_gateway
+        self._audit_attempt = 0.0
+        # target -> newest saved full scan, read from history once per target
+        # (list_scans parses every saved scan, far too heavy for each sweep).
+        self._audit_history: dict[str, float] = {}
         self._thread: threading.Thread | None = None
         # Replaced on every start(), so a loop from a previous start keeps its
         # own (already set) event and exits instead of being revived.
@@ -95,6 +148,8 @@ class LiveEngine:
         self.checks = 0
         self._port_attempts: dict[str, float] = {}
         self._speed_attempt = 0.0
+        self._forced = False          # "scan now" overrides hours and pauses once
+        self.hold: dict | None = None  # why automatic scans are waiting, and until when
         self._bt_thread: threading.Thread | None = None
         self._bt_stop = threading.Event()
 
@@ -135,6 +190,7 @@ class LiveEngine:
         if self.sweeping:
             return {"ok": True, "already": True}
         if self.running:
+            self._forced = True
             self._kick.set()
         else:
             threading.Thread(target=self.sweep_once, daemon=True).start()
@@ -161,6 +217,9 @@ class LiveEngine:
         while not stop.is_set():
             try:
                 s = settings.load()
+                if not sweep_window(s)[0]:
+                    stop.wait(30)       # paused or outside scan hours
+                    continue
                 macs = [e["mac"] for e in monitor.load_known().get("devices", {}).values()
                         if e.get("mac")]
                 ok = not self._bluetooth_scan(s, macs, bluetooth.CONSTANT_SECS)
@@ -171,20 +230,36 @@ class LiveEngine:
     def _bluetooth_scan(self, s: dict, macs: list[str], seconds: int = bluetooth.SCAN_SECS) -> str | None:
         """One scan, with its alerts. Returns any error."""
         res = bluetooth.watch(macs, s["bluetooth_min_rssi"], seconds)
-        if res["events"] and s["alerts"]:
-            monitor.notify_events(res["events"])
+        monitor.dispatch(res["events"], s["alerts"])
         return res["error"]
 
     # -- the loop ----------------------------------------------------------
 
     def _loop(self, stop: threading.Event):
+        # A restart (any settings save) doesn't sweep again if the last sweep
+        # is still fresh; it waits out the rest of the interval instead.
+        interval = settings.load()["interval"]
+        if self.last_check and time.time() - self.last_check < interval:
+            self.next_check = self.last_check + interval
+            self._kick.wait(self.next_check - time.time())
+            self._kick.clear()
         while not stop.is_set():
-            self.sweep_once()
+            s = settings.load()
+            ok, resume, why = sweep_window(s)
+            if ok or self._forced:
+                self._forced = False
+                self.hold = None
+                self.sweep_once()
+                wait = settings.load()["interval"]
+                self.next_check = time.time() + wait
+            else:
+                self.hold = {"reason": why, "until": resume}
+                self.next_check = resume
+                # Re-check at least every few minutes: settings or the clock may move.
+                wait = max(1.0, min((resume or 0) - time.time(), 300)) if resume else 300
             if stop.is_set():
                 break
-            interval = settings.load()["interval"]
-            self.next_check = time.time() + interval
-            self._kick.wait(interval)
+            self._kick.wait(wait)
             self._kick.clear()
 
     def current_target(self) -> str:
@@ -214,13 +289,22 @@ class LiveEngine:
             self.last_error = None
             self.checks += 1
             self.last_check = time.time()
+            if s["guard"]:
+                self.phase = "checking for ARP spoofing"
+                self._guard(s)
             if s["auto_ports"]:
                 self._refresh_ports(s)
+            if self._audit and s["audit_hours"]:
+                if target not in self._audit_history:
+                    self._audit_history[target] = last_audit_time(target)
+                if audit_due(s, max(self._audit_attempt, self._audit_history[target])):
+                    self.phase = "running the scheduled full audit"
+                    self._audit_attempt = time.time()
+                    self._audit(target, s["audit_scripts"])
             if s["internet_watch"]:
                 self.phase = "checking the internet"
                 events = nettools.watch_internet(nettools.check_internet(nettools.default_gateway()))
-                if s["alerts"]:
-                    monitor.notify_events(events)
+                monitor.dispatch(events, s["alerts"])
             if speedtest_due(s, self._speed_attempt):
                 self.phase = "testing internet speed"
                 self._speed_attempt = time.time()
@@ -235,15 +319,28 @@ class LiveEngine:
             self.sweeping = False
             self._sweep_lock.release()
 
+    def note_audit(self, target: str, ts: float) -> None:
+        """A full scan of `target` was saved (scheduled or by hand)."""
+        self._audit_history[target] = max(ts, self._audit_history.get(target, 0))
+
+    def _guard(self, s: dict) -> None:
+        try:
+            events = guard.check(self._gateway(), scanner._neigh(), devices.route_dns())
+        except Exception:  # noqa: BLE001 - the watch must never break a sweep
+            return
+        monitor.dispatch(events, s["alerts"])
+
     def pick_port_candidate(self, s: dict, now: float | None = None) -> tuple[str, dict] | None:
-        """The online device whose port data is missing or oldest (past the refresh age)."""
+        """The online device whose port data is missing or oldest (past the refresh age).
+        Ignored devices are never scanned in the background."""
         now = now or time.time()
         known = monitor.load_known().get("devices", {})
+        ignored = devices.ignored_keys()
         store = devices.load_device_ports()
         cutoff = now - s["port_refresh_hours"] * 3600
         best = None
         for k, e in known.items():
-            if not e.get("online", True) or not e.get("ip"):
+            if not e.get("online", True) or not e.get("ip") or k in ignored:
                 continue
             if now - self._port_attempts.get(k, 0) < PORT_RETRY_SECS:
                 continue
@@ -263,20 +360,25 @@ class LiveEngine:
         host, err = devices.scan_device_ports(ip, entry.get("mac"), "standard", use_cve=True)
         if err or not host:
             return
-        if host.get("port_events") and s["alerts"]:
-            monitor.notify_events(host["port_events"])
+        monitor.dispatch(host.get("port_events") or [], s["alerts"])
 
     # -- introspection -----------------------------------------------------
 
     def status(self) -> dict:
         known = monitor.load_known()
         devs = known.get("devices", {}).values()
+        s = settings.load()
+        mode = "manual" if not s["live"] else "hours" if s["use_hours"] else "watch"
         return {
+            "mode": mode,
+            "hold": self.hold if self.running and not self.sweeping else None,
+            "paused_until": s["paused_until"] if s["paused_until"] > time.time() else None,
+            "scan_hours": s["scan_hours"],
             "running": self.running,
             "sweeping": self.sweeping,
             "phase": self.phase,
             "target": self.target or self.current_target(),
-            "interval": settings.load()["interval"],
+            "interval": s["interval"],
             "last_check": self.last_check,
             "last_duration": self.last_duration,
             "next_check": self.next_check if self.running else None,

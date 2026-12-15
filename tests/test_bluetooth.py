@@ -337,7 +337,9 @@ class TestConstantListening(unittest.TestCase):
             engine.BT_RETRY_SECS = saved
 
     def test_sweep_leaves_bluetooth_to_the_constant_loop(self):
-        settings.update({"bluetooth_watch": True, "bluetooth_constant": True, "auto_ports": False})
+        # guard off: it would read this machine's real ARP table and resolvers.
+        settings.update({"bluetooth_watch": True, "bluetooth_constant": True, "auto_ports": False,
+                         "guard": False})
         calls = []
         saved = engine.scanner.discover_detailed, engine.lanid.identify
         engine.scanner.discover_detailed = lambda t: []

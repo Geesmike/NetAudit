@@ -22,7 +22,8 @@ Tests live in `tests/` (pure-logic, no network/nmap; nmap is stubbed via
 monkeypatched `subprocess.run`). Run them after changing any backend module.
 They cover the bugs this project has hit: scope lock (incl. IPv6 → clean
 `ScopeError`), the `--open` host-drop (via `scan()`'s discovery+merge), the
-single-IP ports wipe (`_latest_scan_map`), MAC-key agreement between
+single-IP ports wipe (`_latest_scan_map`), the guard (`test_guard.py`), push payloads,
+report building and `audit_due` (`test_push_report.py`), MAC-key agreement between
 `monitor._key` and `devices.dev_key`, CVE-cache offline fallback, and (in
 `test_live.py`) presence merging: offline grace, IP-keyed twins, re-keying,
 "new" semantics, engine restart, mDNS packet parsing. NOT unit-tested:
@@ -55,6 +56,10 @@ Flask app (`app.py`) + single-page dashboard (`templates/index.html`,
 | `lanid.py` | mDNS / UPnP / NetBIOS / WS-Discovery names, models, services (LAN-only, stdlib) |
 | `fingerprint.py` | TLS cert (own DER parser), web page, Cast/Roku probes on open ports |
 | `nettools.py` | internet check + outage log, DNS, traceroute, read-only UPnP router check |
+| `guard.py` | passive LAN attack watch: router-MAC pin, ARP spoof, shared MACs, DNS change |
+| `report.py` | posture report (exposure matrix, hygiene, action plan) for `/report` + `/api/report` |
+| `localonly.py` | per-request check: loopback Host only, no cross-site writes (CSRF / DNS rebinding) |
+| `push.py` | opt-in webhook alerts (ntfy / Discord / Slack / JSON) via `monitor.SINKS` |
 | `bluetooth.py` | opt-in Bluetooth presence watch via `bluetoothctl` + `busctl` (no root, listen-only) |
 | `scanner.py` | nmap orchestration, XML parse, ARP table, **scope validation** |
 | `analysis.py` | risk heuristics + CVE enrichment (CIRCL) + disk cache |
@@ -132,6 +137,44 @@ overview / events only when `monitor.rev()` moved (every store write calls
 - **The router check must stay read-only**: only IGD `Get*` SOAP actions, only to
   the default gateway. Never add `AddPortMapping`/`DeletePortMapping`.
 - **Never add device blocking via ARP spoofing**, even though Fing does it.
+- **When scans run is the user's call.** `engine.sweep_window()` gates every
+  AUTOMATIC scan (sweeps, background ports, constant Bluetooth): `paused_until`
+  wins, then `use_hours` + `scan_hours` (24-bit mask, local hours). `live=False`
+  is "only when I ask". "Scan now" sets `_forced` and always runs. A loop
+  restart (any settings save) doesn't re-sweep if the last sweep is fresh.
+- **Muted/ignored devices are filtered at the source**: `monitor.filter_events`
+  (registered by devices.py) runs in `merge_sweep`, `add_events` and `dispatch`,
+  so they never reach the log, desktop or push. Muted = no joins/leaves/moves;
+  ignored = nothing, hidden from hosts, not graded, no background port scans.
+  `devices.ALWAYS_SHOWN` (router-MAC/ARP-spoof/DNS) can never be silenced.
+- **Alert categories** (`alert_new/ports/security/internet/presence`, mapped in
+  `monitor.ALERT_CATEGORY`) gate desktop AND push, not the log. Joins/leaves
+  are off by default: phones sleep and wake all day.
+- **Alerts go through `monitor.dispatch(events, desktop)`**, never straight to
+  `notify_events`: dispatch also feeds the sinks (webhook push), which must fire
+  even when desktop alerts are off.
+- **The guard only trusts fresh ARP states** (`REACHABLE/DELAY/PROBE`): a STALE
+  entry can be an old DHCP lease, which would fake a "shared MAC". Pins are per
+  gateway IP so roaming networks stays silent. A MAC answering for most fresh
+  neighbours (≥ `PROXY_MIN` = 6) is treated as a MAC-NAT range extender; below
+  that, a small LAN could hide real spoofing behind the extender rule.
+- **The scan schedule lives in the hero**, not config: mode switch, interval,
+  pause, and the clickable/draggable hour bar (`renderSchedule`). The prompt
+  line (`#p-cmd`) mirrors the mode. The log defaults to "changes that matter"
+  (joins/leaves hidden, count shown), remembered in localStorage.
+- **Every request passes `localonly.allowed`** (`app._local_only`): the Host
+  must be loopback and writes must not be cross-site. `get_json(force=True)`
+  parses a text/plain cross-site POST, so without this any web page could set
+  `webhook_url` and receive every alert. Keep it when adding endpoints.
+- **The guard's DNS is the default-route link only** (`devices.route_dns`), not
+  `dns_servers()`: VPN/container links come and go and would read as hijacks.
+  Router MACs are a trusted *list* per network (`macs`), so a trusted range
+  extender doesn't re-alert on every roam; a spoof state is kept, not cleared,
+  on a sweep where the router is missing from the ARP table.
+- **Scheduled audits run on their own thread** (`app._scheduled_audit`): a full
+  `-sV` scan takes minutes and must not stall presence sweeps. One at a time.
+  NSE scripts only with `audit_scripts` (opt-in). The last-audit time is read
+  from history once per target, then kept by `LiveEngine.note_audit`.
 - **Bluetooth stays listen-only**: never pair or connect. Rotating addresses are
   counted, never stored, because a stored one identifies nothing and would only
   log strangers. RSSI exists on a device only while discovery is running, so
@@ -159,6 +202,7 @@ overview / events only when `monitor.rev()` moved (every store write calls
 `sessions` for 7 days, `ident`, `missed`; `seeded_at`) · `monitor_events.json`
 (newest 1000) · `cve_cache.json` (7-day TTL) · `oui.json` (~1.4 MB, ~40k
 vendors) · `device_labels.json` · `device_ports.json` · `settings.json`
+· `guard.json` (per-gateway MAC/DNS pins, shared MACs, acks)
 · `speedtest_last.json` + `speedtest_history.json` (newest 100)
 · `internet_log.json` (outages, newest 200)
 · `bluetooth.json` (stable-address devices, 30 days; recent rotating counts)
@@ -218,6 +262,9 @@ Wake-on-LAN sends a UDP broadcast on demand.
    (`/api/internet`), or each sweep only if the user opts in (`internet_watch`).
    Off by default, as are scheduled speed tests (`speedtest_hours`).
 8. `tracepath` to `1.1.1.1` — only for `/api/traceroute?target=internet`.
+9. The user's `webhook_url` (`push.py`) — **opt-in, empty by default**; alert
+   text (device names/IPs) is POSTed there. Only http(s) accepted. "send test
+   alert" in config hits `/api/push/test`.
 
 Don't add external calls without flagging it — users expect this to stay local.
 
@@ -239,7 +286,7 @@ Don't add external calls without flagging it — users expect this to stay local
   for everything, Departure Mono (pixel) only for big names. Hosts render as
   an htop-style table with text presence bars (`█` online, `·` away, `░`
   untracked; needs `presence` from `enrich`). Keyboard: `/ j k ⏎ s t 1-5 ?`,
-  `b` (Bluetooth listen), and `c p w` inside the inspector. Messages use `[OK]/[ERR]/[HIGH]` tags.
+  `b` (Bluetooth listen), `r` (report), `1-6` filters (6 = ignored), and `m i` (mute/ignore) plus `c p w` inside the inspector. Messages use `[OK]/[ERR]/[HIGH]` tags.
 - **Static assets are cache-busted** with `?v=<mtime>` (see `_asset_ver` in
   app.py). After editing `app.js`/`style.css` a normal reload suffices; no
   hard-reload needed.

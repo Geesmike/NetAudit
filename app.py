@@ -26,15 +26,30 @@ import bluetooth
 import devices as devices_mod
 import engine
 import fingerprint
+import guard
+import localonly
 import monitor
 import nettools
 import oui
+import push
+import report
 import scanner
 import settings
 import speedtest
 import storage
 
 app = Flask(__name__)
+
+
+@app.before_request
+def _local_only():
+    """Refuse DNS-rebinding hosts and cross-site writes (see localonly.py)."""
+    ok, why = localonly.allowed(request.method, request.host,
+                                request.headers.get("Origin"),
+                                request.headers.get("Sec-Fetch-Site"))
+    if not ok:
+        return jsonify({"error": why}), 403
+    return None
 
 
 _GW_CACHE = {"ts": 0.0, "gw": None}
@@ -79,7 +94,57 @@ def _suggest_subnet() -> str:
     return f"{octets[0]}.{octets[1]}.{octets[2]}.0/24"
 
 
-ENGINE = engine.LiveEngine(target_resolver=_suggest_subnet)
+def _scheduled_audit(target: str, scripts: bool = False) -> None:
+    """Engine hook: start a full audit in the background (it can take minutes,
+    and presence sweeps must keep running meanwhile)."""
+    with _LOCK:
+        if any(r["meta"].get("scheduled") and not r["finished"] for r in _SCANS.values()):
+            return
+        scan_id = uuid.uuid4().hex[:12]
+        _SCANS[scan_id] = {"status": "queued", "started": time.time(), "finished": None,
+                           "result": None, "error": None,
+                           "meta": {"target": target, "profile": "standard", "cve": True,
+                                    "safe_scripts": scripts, "scheduled": True}}
+        _prune_scans()
+
+    def run():
+        _run_scan(scan_id, target, "standard", True, safe_scripts=scripts)
+        rec = _SCANS.get(scan_id) or {}
+        if rec.get("status") != "done":
+            return
+        ev = monitor.make_event("audit_done", "", {"ip": None, "hostname": "Scheduled audit"},
+                                _audit_detail(target, rec["result"]))
+        monitor.add_events([ev])
+        monitor.dispatch([ev], settings.load()["alerts"])
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _audit_detail(target: str, result: dict) -> str:
+    summ = (result or {}).get("summary") or {}
+    sev = summ.get("by_severity") or {}
+    bits = [f"{summ.get('hosts', len(result.get('hosts', [])))} hosts",
+            f"{summ.get('open_ports', 0)} open ports"]
+    bits += [f"{sev[k]} {k}" for k in ("critical", "high") if sev.get(k)]
+    try:
+        base, head = storage.latest_two_for_target(target)
+        if base and head:
+            d = storage.diff_scans(base, head)
+            opened = sum(len(h["new_ports"]) for h in d["host_changes"])
+            cves = sum(len(h["new_cves"]) for h in d["host_changes"])
+            change = [f"+{len(d['new_hosts'])} hosts" if d["new_hosts"] else "",
+                      f"+{opened} ports" if opened else "",
+                      f"+{cves} CVEs" if cves else ""]
+            change = [c for c in change if c]
+            bits.append(("vs last: " + ", ".join(change)) if change else "no change since last audit")
+    except Exception:  # noqa: BLE001 - the summary is a nicety
+        pass
+    return "; ".join(bits)
+
+
+ENGINE = engine.LiveEngine(target_resolver=_suggest_subnet,
+                           audit_runner=_scheduled_audit,
+                           gateway_resolver=lambda: _gateway())
+monitor.SINKS.append(push.dispatch)
 
 # Fetch the IEEE OUI database in the background on first boot (non-blocking),
 # then start the live engine (sweeps the network every couple of minutes).
@@ -135,8 +200,7 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
         result["hosts"] = [devices_mod.enrich(h, gw, h, labels)
                            for h in result["hosts"]]
         changes = devices_mod.record_host_ports(result["hosts"], profile)
-        if changes and settings.load()["alerts"]:
-            monitor.notify_events(changes)
+        monitor.dispatch(changes, settings.load()["alerts"])
         rec["result"] = result
         rec["status"] = "done"
         rec["finished"] = time.time()
@@ -148,6 +212,7 @@ def _run_scan(scan_id: str, target: str, profile: str, use_cve: bool,
                 "elapsed": round(rec["finished"] - rec["started"], 1),
                 "result": result,
             })
+            ENGINE.note_audit(target, time.time())
         except Exception:  # noqa: BLE001 - persistence must never break a scan
             pass
     except scanner.ScopeError as exc:
@@ -293,10 +358,13 @@ def api_live():
         client_rev = -1
     out = {"status": status, "rev": status["rev"], "changed": client_rev != status["rev"]}
     if out["changed"]:
-        devs = devices_mod.inventory(_gateway())
+        gw = _gateway()
+        devs = devices_mod.inventory(gw)
+        gstat = guard.status(gw)
         out["devices"] = devs
-        out["overview"] = devices_mod.overview(devs)
+        out["overview"] = devices_mod.overview(devs, gstat["findings"])
         out["events"] = list(reversed(monitor.load_events()[-60:]))
+        out["guard"] = gstat
     return jsonify(out)
 
 
@@ -310,8 +378,11 @@ def api_sweep():
 @app.route("/api/settings", methods=["GET", "POST"])
 def api_settings():
     if request.method == "GET":
-        return jsonify({"settings": settings.load(), "auto_target": _suggest_subnet()})
+        return jsonify({"settings": settings.load(), "auto_target": _suggest_subnet(),
+                        "push_last": push.last_result()})
     data = request.get_json(force=True, silent=True) or {}
+    if data.get("webhook_url") and not push.valid_url(str(data["webhook_url"]).strip()):
+        return jsonify({"error": "Webhook URL must start with http:// or https://"}), 400
     if data.get("target"):
         try:
             data["target"] = scanner.validate_target(data["target"])
@@ -319,7 +390,21 @@ def api_settings():
             return jsonify({"error": str(exc)}), 400
     new = settings.update(data)
     ENGINE.apply_settings()
-    return jsonify({"settings": new, "auto_target": _suggest_subnet()})
+    return jsonify({"settings": new, "auto_target": _suggest_subnet(),
+                    "push_last": push.last_result()})
+
+
+@app.route("/api/pause", methods=["POST"])
+def api_pause():
+    """Hold automatic scans for `minutes` (0 resumes). "Scan now" still works."""
+    data = request.get_json(force=True, silent=True) or {}
+    try:
+        minutes = max(0, min(7 * 24 * 60, int(float(data.get("minutes", 0)))))
+    except (TypeError, ValueError):
+        return jsonify({"error": "minutes must be a number"}), 400
+    settings.update({"paused_until": time.time() + minutes * 60 if minutes else 0})
+    ENGINE.apply_settings()
+    return jsonify({"ok": True, "status": ENGINE.status()})
 
 
 @app.route("/api/baseline/reset", methods=["POST"])
@@ -375,6 +460,15 @@ def api_device(key: str):
 def api_device_forget(key: str):
     res = devices_mod.forget(key)
     return jsonify(res), (404 if res.get("error") else 200)
+
+
+@app.route("/api/device/<key>/flags", methods=["POST"])
+def api_device_flags(key: str):
+    """Mute a device's joins/leaves, or ignore it entirely."""
+    data = request.get_json(force=True, silent=True) or {}
+    pick = lambda f: None if f not in data else bool(data[f])  # noqa: E731
+    return jsonify(devices_mod.set_flags(key.lower(), quiet=pick("quiet"),
+                                         ignore=pick("ignore")))
 
 
 @app.route("/api/device/<key>/label", methods=["POST"])
@@ -496,6 +590,62 @@ def api_router():
 
 
 # ---------------------------------------------------------------------------
+# LAN attack watch (ARP poisoning / router MAC / DNS), posture report, push
+# ---------------------------------------------------------------------------
+
+@app.route("/api/guard")
+def api_guard():
+    return jsonify(guard.status(_gateway()))
+
+
+@app.route("/api/guard/accept", methods=["POST"])
+def api_guard_accept():
+    res = guard.accept(_gateway())
+    return jsonify(res), (400 if res.get("error") else 200)
+
+
+def _report(with_router: bool) -> dict:
+    gw = _gateway()
+    devs = [d for d in devices_mod.inventory(gw) if not d.get("ignored")]
+    gstat = guard.status(gw)
+    router = None
+    if with_router and gw:
+        try:
+            router = nettools.router_check(gw)
+        except Exception as exc:  # noqa: BLE001 - the report still stands without it
+            router = {"error": str(exc), "findings": []}
+    known = monitor.load_known()
+    return report.build(
+        devs, devices_mod.overview(devs, gstat["findings"]), gstat, monitor.load_events(),
+        nettools.load_log(), storage.list_scans(),
+        baseline=monitor.baseline_time(known), router=router,
+        network={"target": ENGINE.current_target(), "gateway": gw,
+                 "dns": gstat.get("dns") or devices_mod.dns_servers()})
+
+
+@app.route("/api/report")
+def api_report():
+    return jsonify(_report(request.args.get("router") == "1"))
+
+
+@app.route("/report")
+def report_page():
+    return render_template("report.html", r=_report(request.args.get("router") == "1"),
+                           fmt_time=lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+                           if ts else "never")
+
+
+@app.route("/api/push/test", methods=["POST"])
+def api_push_test():
+    data = request.get_json(force=True, silent=True) or {}
+    url = str(data.get("url") or settings.load()["webhook_url"]).strip()
+    if not url:
+        return jsonify({"error": "Enter a webhook URL first."}), 400
+    res = push.test(url)
+    return jsonify(res), (400 if res.get("error") else 200)
+
+
+# ---------------------------------------------------------------------------
 # Bluetooth presence watch
 # ---------------------------------------------------------------------------
 
@@ -514,8 +664,7 @@ def api_bluetooth():
 def api_bluetooth_scan():
     macs = [e["mac"] for e in monitor.load_known().get("devices", {}).values() if e.get("mac")]
     res = bluetooth.watch(macs, settings.load()["bluetooth_min_rssi"])
-    if res["events"] and settings.load()["alerts"]:
-        monitor.notify_events(res["events"])
+    monitor.dispatch(res["events"], settings.load()["alerts"])
     return jsonify({**_bluetooth_state(), "error": res["error"]}), (400 if res["error"] else 200)
 
 

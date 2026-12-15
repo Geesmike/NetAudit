@@ -17,7 +17,7 @@ class TestOui(unittest.TestCase):
 
     def test_locally_administered(self):
         self.assertTrue(oui.is_locally_administered("4e:54:eb:43:0a:5b"))   # 0x4e & 2 = 2
-        self.assertFalse(oui.is_locally_administered("00:11:22:33:44:01"))  # 0xd4 & 2 = 0
+        self.assertFalse(oui.is_locally_administered("00:11:22:33:44:01"))  # 0x00 & 2 = 0
         self.assertFalse(oui.is_locally_administered("b8:27:eb:00:00:00"))
 
     def test_vendor_builtin(self):

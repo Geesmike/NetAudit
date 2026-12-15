@@ -166,6 +166,57 @@ def set_label(key: str, name: str = "", notes: str = "",
     return {"ok": True, "key": key, "label": entry}
 
 
+# -- noise control: mute (no join/leave lines) and ignore (out of sight) -----
+
+# Events about the network itself, never silenced by muting or ignoring a
+# device: ignoring the router must not hide a man-in-the-middle.
+ALWAYS_SHOWN = {"gateway_mac_change", "gateway_mac_restored", "arp_spoof", "dns_change"}
+PRESENCE_TYPES = {"device_online", "device_offline", "ip_change"}
+
+
+def set_flags(key: str, quiet: bool | None = None, ignore: bool | None = None) -> dict:
+    """Mute a device's joins/leaves (`quiet`) or ignore it completely (`ignore`)."""
+    with _LABELS_LOCK:
+        labels = load_labels()
+        entry = labels.get(key, {})
+        for flag, val in (("quiet", quiet), ("ignore", ignore)):
+            if val is not None:
+                entry[flag] = bool(val)
+        entry = {k: v for k, v in entry.items() if v}
+        if entry:
+            labels[key] = entry
+        else:
+            labels.pop(key, None)
+        save_labels(labels)
+    monitor.bump()      # the board shows the flags
+    return {"ok": True, "key": key, "quiet": bool(entry.get("quiet")),
+            "ignore": bool(entry.get("ignore"))}
+
+
+def ignored_keys(labels: dict | None = None) -> set[str]:
+    labels = load_labels() if labels is None else labels
+    return {k for k, v in labels.items() if v.get("ignore")}
+
+
+def filter_events(events: list[dict], labels: dict | None = None) -> list[dict]:
+    """Drop events the user silenced: everything about an ignored device, and
+    joins/leaves/moves of a muted one. Network-level alerts always pass."""
+    labels = load_labels() if labels is None else labels
+    out = []
+    for e in events:
+        lab = labels.get(e.get("key") or "") or {}
+        if e.get("type") not in ALWAYS_SHOWN:
+            if lab.get("ignore"):
+                continue
+            if lab.get("quiet") and e.get("type") in PRESENCE_TYPES:
+                continue
+        out.append(e)
+    return out
+
+
+monitor.EVENT_FILTER = lambda events: filter_events(events)
+
+
 def rekey(old: str, new: str) -> None:
     """Move labels/ports from an IP key to the MAC key the device now has."""
     with _LABELS_LOCK:
@@ -410,6 +461,8 @@ def enrich(entry: dict, gateway: str | None = None,
         "probe": probe or None,
         "services": [lanid.SERVICE_LABELS.get(s, s) for s in services],
         "custom_name": bool(lab.get("name")),
+        "quiet": bool(lab.get("quiet")),
+        "ignored": bool(lab.get("ignore")),
         "notes": lab.get("notes", ""),
         "open_ports": port_ints,
         "ports_ts": ports_ts,
@@ -518,10 +571,14 @@ def get_device(key: str, gateway: str | None = None) -> dict | None:
 _SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
-def overview(devs: list[dict]) -> dict:
-    """Network-wide security + freshness summary for the dashboard."""
+def overview(devs: list[dict], extra: list[dict] | None = None) -> dict:
+    """Network-wide security + freshness summary for the dashboard.
+    `extra` adds network-level findings (guard.findings) to the list and score.
+    Ignored devices count for nothing: they're the user's call, not a risk."""
+    ignored = sum(1 for d in devs if d.get("ignored"))
+    devs = [d for d in devs if not d.get("ignored")]
     store = load_device_ports()
-    findings = []
+    findings = list(extra or [])
     cves = 0
     for d in devs:
         rec = store.get(d["key"]) or {}
@@ -565,6 +622,7 @@ def overview(devs: list[dict]) -> dict:
     online = [d for d in devs if d["online"]]
     return {
         "total": len(devs),
+        "ignored": ignored,
         "online": len(online),
         "new_24h": sum(1 for d in devs if d["is_new"]),
         "randomized": sum(1 for d in devs if d["randomized"]),
@@ -637,6 +695,27 @@ def _cmd(args: list[str], timeout: int = 5) -> str:
 def dns_servers() -> list[str]:
     resolv = _cmd(["resolvectl", "dns"]) or _cmd(["cat", "/etc/resolv.conf"])
     return sorted(set(re.findall(r"(\d+\.\d+\.\d+\.\d+)", resolv)))
+
+
+def parse_link_dns(text: str) -> list[str]:
+    """IPv4 resolvers from `resolvectl dns <iface>` ("Link 2 (wlp1s0): a b")."""
+    return sorted(set(re.findall(r"(?<![\d.])(\d+\.\d+\.\d+\.\d+)(?![\d.])",
+                                 text.split(":", 1)[-1])))
+
+
+def route_dns() -> list[str]:
+    """
+    Resolvers of the interface that carries the default route only. The
+    whole-system list also has VPN/container links (tailscale0, docker0...),
+    which come and go and would look like a DNS hijack every time.
+    Without systemd-resolved, /etc/resolv.conf is the only (stable) answer.
+    """
+    m = re.search(r"default via \S+ dev (\S+)", _cmd(["ip", "route", "show", "default"]))
+    if m:
+        own = parse_link_dns(_cmd(["resolvectl", "dns", m.group(1)]))
+        if own:
+            return own
+    return sorted(set(re.findall(r"(\d+\.\d+\.\d+\.\d+)", _cmd(["cat", "/etc/resolv.conf"]))))
 
 
 def netinfo(include_public: bool = True) -> dict:
